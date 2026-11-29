@@ -216,6 +216,43 @@
         <ul data-fp-apply-skipped></ul>
       </div>
 
+      <form class="fp-form card hidden" data-fp-move-form aria-labelledby="fp-move-title">
+        <h4 id="fp-move-title" data-fp-move-title>Move session</h4>
+        <label for="fp-move-date">New date</label>
+        <input id="fp-move-date" type="date" required data-fp-move-date>
+        <p class="text-muted">Any date is allowed. The session keeps its exercises and targets, and its original date is remembered.</p>
+        <p class="fp-form-error hidden" data-fp-move-error role="alert"></p>
+        <div class="fp-actions">
+          <button type="submit" class="btn-primary">Move session</button>
+          <button type="button" class="btn-secondary" data-fp-action="close-session-action">Back</button>
+        </div>
+      </form>
+
+      <div class="fp-confirm card hidden" data-fp-session-confirm role="alertdialog" aria-labelledby="fp-session-confirm-title" aria-describedby="fp-session-confirm-text">
+        <h4 id="fp-session-confirm-title" data-fp-session-confirm-title></h4>
+        <p id="fp-session-confirm-text" data-fp-session-confirm-text></p>
+        <p class="fp-form-error hidden" data-fp-session-confirm-error role="alert"></p>
+        <div class="fp-actions">
+          <button type="button" class="btn-primary" data-fp-action="confirm-session-action" data-fp-session-confirm-button></button>
+          <button type="button" class="btn-secondary" data-fp-action="close-session-action" data-fp-session-confirm-cancel></button>
+        </div>
+      </div>
+
+      <form class="fp-form card hidden" data-fp-manual-form aria-labelledby="fp-manual-title">
+        <h4 id="fp-manual-title">Add a planned session</h4>
+        <label for="fp-manual-date">Date</label>
+        <input id="fp-manual-date" type="date" required data-fp-manual-date>
+        <label for="fp-manual-routine">Routine</label>
+        <select id="fp-manual-routine" data-fp-manual-routine></select>
+        <p class="text-muted hidden" data-fp-manual-empty>No active routines to plan. Add a routine first.</p>
+        <p class="text-muted">The session gets a copy of the routine's current exercises and targets. Archived routines cannot be used.</p>
+        <p class="fp-form-error hidden" data-fp-manual-error role="alert"></p>
+        <div class="fp-actions">
+          <button type="submit" class="btn-primary" data-fp-manual-submit>Add session</button>
+          <button type="button" class="btn-secondary" data-fp-action="close-manual">Back</button>
+        </div>
+      </form>
+
       <p class="text-muted hidden" data-fp-week-loading>Loading week…</p>
 
       <div class="fp-library-error hidden" data-fp-week-error role="alert">

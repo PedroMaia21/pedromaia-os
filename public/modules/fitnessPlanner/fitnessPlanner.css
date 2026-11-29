@@ -416,3 +416,34 @@
 .fp .fp-status-completed {
     color: var(--color-success);
 }
+
+/* --- Planned-session actions (Task 6B) --- */
+
+.fp .fp-week .fp-form,
+.fp .fp-week .fp-confirm {
+    margin-bottom: var(--space);
+}
+
+.fp .fp-day-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.fp .fp-day-header .fp-day-heading {
+    margin: 0;
+}
+
+.fp .fp-session-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.fp .fp-session-sync {
+    font-size: 0.85rem;
+}

@@ -1,4 +1,4 @@
-// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, and 6A).
+// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, 6A, and 6B).
 //
 // - node:module hooks replace the browser-only imports: the Firebase CDN
 //   modules, the shared public/js/firebase.js, and (for the controller only)
@@ -11,7 +11,8 @@
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import {
-  validateExercise, validateRoutine, validateWeeklyTemplate, planTemplateApplication, compareLocalDates
+  ValidationError, LifecycleKind, validateExercise, validateRoutine, validateWeeklyTemplate,
+  validatePlannedSession, planTemplateApplication, compareLocalDates, transition
 } from "../../public/modules/fitnessPlanner/fitnessPlanner.engine.js";
 
 export const MODULE_DIR = new URL("../../public/modules/fitnessPlanner/", import.meta.url);
@@ -62,6 +63,9 @@ registerHooks({
     return resolved;
   }
 });
+
+// The real service's error classes, loaded after the hooks so its Firestore import is stubbed.
+const { FitnessServiceError, ServiceErrorCode } = await import(SERVICE_URL);
 
 /* ===============================
    MINIMAL DOM
@@ -336,7 +340,9 @@ function deferred() {
  * reverts the stored document, as Firestore does. Exercise calls are recorded
  * in `calls`; routine calls in `routineCalls`, and routine writes in `routineWrites`.
  * Weekly-template calls go to `templateCalls`/`templateWrites`; planned-session
- * calls (list, apply) to `plannedCalls`. `template` is the stored template (null:
+ * calls (list, apply, get, update, status, create) to `plannedCalls`, and their
+ * writes to `plannedWrites`. Planned-session writes mirror the service guards
+ * (PLANNED only, allowed fields, MANUAL creation rules) and merge like updateDoc. `template` is the stored template (null:
  * none); `invalidTemplate` is a `{ id, invalid, reason }` record returned instead.
  */
 export function createFakeService(initial = [], {
@@ -349,6 +355,25 @@ export function createFakeService(initial = [], {
   const plannedStore = new Map(planned.map(session => [session.id, clone(session)]));
   let nextId = 1;
   let nextRoutineId = 1;
+  let nextPlannedId = 1;
+
+  /** Applies a planned-session write locally; a rejection reverts it, as Firestore does. */
+  function plannedWrite(id, apply) {
+    const previous = plannedStore.get(id);
+    plannedStore.set(id, apply(previous === undefined ? undefined : clone(previous)));
+    const write = deferred();
+    const entry = {
+      id,
+      resolve: () => write.resolve(),
+      reject: error => {
+        previous === undefined ? plannedStore.delete(id) : plannedStore.set(id, previous);
+        write.reject(error);
+      }
+    };
+    service.plannedWrites.push(entry);
+    if (service.autoAck) entry.resolve();
+    return { id, write: write.promise };
+  }
   const service = {
     uid: "user-a",
     calls: [],
@@ -449,9 +474,11 @@ export function createFakeService(initial = [], {
     plannedCalls: [],
     plannedStore,
     invalidPlanned,
-    planHold: { template: false, list: false, apply: false },
-    planHeld: { template: [], list: [], apply: [] },
-    planFail: { template: null, list: null, apply: null },
+    plannedWrites: [],
+    planHold: { template: false, list: false, apply: false, get: false },
+    planHeld: { template: [], list: [], apply: [], get: [] },
+    planFail: { template: null, list: null, apply: null, get: null },
+    plannedGetResult: null, // when set, getPlannedSession returns this instead of the store
 
     async getWeeklyTemplate() {
       service.templateCalls.push({ op: "get" });
@@ -490,6 +517,50 @@ export function createFakeService(initial = [], {
       return { docs: [...plannedStore.values()].filter(inRange).map(clone), invalid: service.invalidPlanned.map(clone) };
     },
 
+    async getPlannedSession(id) {
+      service.plannedCalls.push({ op: "get", id });
+      if (service.planHold.get) { const d = deferred(); service.planHeld.get.push(d); await d.promise; }
+      if (service.planFail.get) throw service.planFail.get;
+      if (service.plannedGetResult !== null) return clone(service.plannedGetResult);
+      const invalidRecord = service.invalidPlanned.find(record => record.id === id);
+      if (invalidRecord) return clone(invalidRecord);
+      return plannedStore.has(id) ? clone(plannedStore.get(id)) : null;
+    },
+
+    /** Like the service: PLANNED only, allowed fields only, validated merge; the stored document is merged (updateDoc). */
+    updatePlannedSession(planned, changes) {
+      service.plannedCalls.push({ op: "update", id: planned?.id, changes: clone(changes) });
+      if (planned?.status !== "PLANNED") {
+        throw new FitnessServiceError(ServiceErrorCode.INVALID_STATE, "Only PLANNED sessions can be edited.");
+      }
+      const keys = Object.keys(changes ?? {});
+      if (!keys.length || keys.some(key => !["localDate", "routineId", "routineName", "items"].includes(key))) {
+        throw new ValidationError("changes", "changes must contain only localDate, routineId, routineName, items.");
+      }
+      validatePlannedSession({ ...planned, ...changes });
+      return plannedWrite(planned.id, previous => ({ ...previous, ...clone(changes) }));
+    },
+
+    setPlannedSessionStatus(planned, to, now) {
+      service.plannedCalls.push({ op: "status", id: planned?.id, to, now });
+      if (to !== "SKIPPED" && to !== "CANCELLED") {
+        throw new ValidationError("status", "Use the workout operations to start, complete, or abandon a planned session.");
+      }
+      const next = transition(LifecycleKind.PLANNED_SESSION, planned, to, now);
+      validatePlannedSession(next);
+      return plannedWrite(planned.id, previous => ({ ...previous, status: next.status }));
+    },
+
+    createManualPlannedSession(planned) {
+      service.plannedCalls.push({ op: "create", planned: clone(planned) });
+      if (planned?.id !== undefined) throw new ValidationError("id", "A new manual planned session must not have an id.");
+      if (planned.origin !== "MANUAL") throw new ValidationError("origin", "origin must be MANUAL.");
+      if (planned.status !== "PLANNED") throw new ValidationError("status", "A new planned session must be PLANNED.");
+      validatePlannedSession(planned);
+      const id = `manual${String(nextPlannedId++).padStart(4, "0")}`;
+      return plannedWrite(id, () => ({ id, ...clone(planned) }));
+    },
+
     /**
      * Mirrors the service's applyWeeklyTemplate (§8.2) with the real engine
      * planner: every existing ID is skipped; missing sessions are created.
@@ -499,7 +570,6 @@ export function createFakeService(initial = [], {
       service.plannedCalls.push({ op: "apply", weekStart });
       if (service.planHold.apply) { const d = deferred(); service.planHeld.apply.push(d); await d.promise; }
       if (service.planFail.apply) throw service.planFail.apply;
-      const { FitnessServiceError, ServiceErrorCode } = await import(SERVICE_URL);
       if (service.invalidTemplate) {
         throw new FitnessServiceError(ServiceErrorCode.INVALID_DOCUMENT, "Weekly template could not be read.");
       }

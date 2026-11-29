@@ -12,7 +12,8 @@ import { createFitnessService, classifyError, ErrorCategory } from "./fitnessPla
 import {
   SCHEMA_VERSION, TrackingType, Laterality, ValidationError, createLocalId,
   PlannedSessionStatus, PlannedSessionOrigin, TemplateSkipReason,
-  todayLocal, addDays, weekStartOf, weekDates, isoWeekday, parseLocalDate, compareLocalDates
+  todayLocal, addDays, weekStartOf, weekDates, isoWeekday, parseLocalDate, compareLocalDates,
+  isValidLocalDate, buildSnapshotItems
 } from "./fitnessPlanner.engine.js";
 
 const ROOT_ID = "fitness-planner";
@@ -162,7 +163,15 @@ const actions = Object.freeze({
   "week-prev": ctx => showWeek(ctx, addDays(ctx.week.weekStart, -7)),
   "week-this": ctx => showWeek(ctx, weekStartOf(todayLocal(new Date()))),
   "week-next": ctx => showWeek(ctx, addDays(ctx.week.weekStart, 7)),
-  "apply-template": ctx => applyTemplate(ctx)
+  "apply-template": ctx => applyTemplate(ctx),
+  "move-session": (ctx, target) => beginMove(ctx, target.dataset.fpId),
+  "skip-session": (ctx, target) => beginStatusChange(ctx, target.dataset.fpId, "skip"),
+  "cancel-session": (ctx, target) => beginStatusChange(ctx, target.dataset.fpId, "cancel"),
+  "refresh-session": (ctx, target) => beginRefresh(ctx, target.dataset.fpId),
+  "confirm-session-action": ctx => confirmSessionAction(ctx),
+  "close-session-action": ctx => closeSessionAction(ctx),
+  "add-manual": (ctx, target) => openManual(ctx, target.dataset.fpDate),
+  "close-manual": ctx => closeManual(ctx)
 });
 
 function bindEvents(ctx) {
@@ -180,6 +189,8 @@ function bindEvents(ctx) {
     if (event.target.closest?.("[data-fp-form]")) saveForm(ctx);
     else if (event.target.closest?.("[data-fp-routine-form]")) saveRoutineForm(ctx);
     else if (event.target.closest?.("[data-fp-template-form]")) saveTemplateForm(ctx);
+    else if (event.target.closest?.("[data-fp-move-form]")) saveMove(ctx);
+    else if (event.target.closest?.("[data-fp-manual-form]")) saveManual(ctx);
   }, { signal: ctx.abort.signal });
 }
 
@@ -214,7 +225,10 @@ const TEMPLATE_PARTS = Object.freeze([
 const WEEK_PARTS = Object.freeze([
   "week-label", "apply", "apply-hint", "week-notice", "week-notice-text", "apply-skipped", "week-loading",
   "week-error", "week-error-message", "week-content", "week-days", "week-invalid", "week-invalid-summary",
-  "week-invalid-list"
+  "week-invalid-list", "move-form", "move-title", "move-date", "move-error", "session-confirm",
+  "session-confirm-title", "session-confirm-text", "session-confirm-error", "session-confirm-button",
+  "session-confirm-cancel", "manual-form", "manual-date", "manual-routine", "manual-empty", "manual-error",
+  "manual-submit"
 ]);
 const OUTDATED_MARKUP_MESSAGE =
   "This page has an outdated copy of the Fitness Planner. Reload the page. If this keeps happening, clear the browser's cached files.";
@@ -1787,10 +1801,9 @@ function followTemplateWrite(ctx, write, reopen) {
    A week is seven local dates from Monday (engine date helpers). Sessions come
    from listPlannedSessions(weekStart, weekStart + 6) and are sorted per day by
    routine name, then ID. "Moved" and "Missed" are derived for display only and
-   never stored; the past never changes a status. Sessions have no actions in
-   Task 6A: STARTED, COMPLETED, and ABANDONED are read-only, and there is no
-   Start control (Task 7). Move, skip, cancel, manual sessions, and refresh
-   are Task 6B.
+   never stored; the past never changes a status. Only PLANNED sessions have
+   actions (move, skip, cancel, refresh: Task 6B); every other status is
+   read-only, and there is no Start control (Task 7).
 ================================ */
 
 const STATUS_LABELS = Object.freeze({
@@ -1822,8 +1835,17 @@ function createWeekState(today) {
     loadSeq: 0,
     loadError: null,
     applying: false,
-    notice: null     // { kind, text, details: [string] } from the last apply
+    notice: null,    // { kind, text, details: [string] } from the last apply or session action
+    reading: false,  // a fresh read for a session action or the manual form is in flight (Task 6B)
+    action: null,    // { kind: "move" | "skip" | "cancel" | "refresh", session, routine?, items?, error }
+    manual: null,    // { saving, error } while the manual-session form is open
+    syncing: new Map() // planned-session id → writes not yet acknowledged
   };
+}
+
+/** One session action, manual form, or fresh read at a time. */
+function isWeekBusy(week) {
+  return week.reading || week.action !== null || week.manual !== null;
 }
 
 /* ---------- Pure helpers (exported for tests) ---------- */
@@ -1918,8 +1940,9 @@ function renderWeek(ctx) {
   show(part(ctx, "week-error"), !week.loading && week.loadError !== null);
   show(part(ctx, "week-content"), ready);
 
+  const busy = isWeekBusy(week);
   part(ctx, "week-days").replaceChildren(...(ready ? groupSessionsByDay(week.weekStart, week.sessions) : [])
-    .map(day => dayItem(day, today)));
+    .map(day => dayItem(ctx, day, today, busy)));
 
   const count = week.invalid.length;
   part(ctx, "week-invalid-summary").textContent = count === 1
@@ -1935,23 +1958,34 @@ function renderWeek(ctx) {
   notice.classList.toggle("fp-notice-error", week.notice?.kind === "error");
   show(notice, week.notice !== null);
 
+  renderSessionPanels(ctx);
   renderApply(ctx);
 }
 
-function dayItem(day, today) {
+function dayItem(ctx, day, today, busy) {
   const item = element("li", "fp-day");
   item.dataset.fpDate = day.date;
-  const heading = element("h4", "fp-day-heading", formatDayLabel(day.date));
+  const label = formatDayLabel(day.date);
+  const heading = element("h4", "fp-day-heading", label);
   if (day.date === today) {
     item.classList.add("fp-day-today");
     heading.append(element("span", "badge", "Today"));
   }
-  item.append(heading);
+  // Task 6B: a manual session defaults to the day it is added from.
+  const add = element("button", "btn-secondary btn-sm", "Add");
+  add.type = "button";
+  add.dataset.fpAction = "add-manual";
+  add.dataset.fpDate = day.date;
+  add.setAttribute("aria-label", `Add a session on ${label}`);
+  add.disabled = busy;
+  const header = element("div", "fp-day-header");
+  header.append(heading, add);
+  item.append(header);
   if (day.sessions.length === 0) {
     item.append(element("p", "fp-day-empty text-muted", "Nothing planned"));
   } else {
     const list = element("ul", "fp-session-list");
-    list.append(...day.sessions.map(session => sessionItem(session, today)));
+    list.append(...day.sessions.map(session => sessionItem(ctx, session, today, busy)));
     item.append(list);
   }
   return item;
@@ -1963,7 +1997,7 @@ function badge(className, text, kind) {
   return node;
 }
 
-function sessionItem(session, today) {
+function sessionItem(ctx, session, today, busy) {
   const { moved, missed } = sessionFlags(session, today);
   const item = element("li", "fp-session");
   item.dataset.fpPlannedId = session.id;
@@ -1987,6 +2021,24 @@ function sessionItem(session, today) {
     const note = element("span", "fp-session-meta text-muted", `Moved from ${formatDayLabel(session.originalLocalDate)}`);
     note.dataset.fpMoved = "";
     item.append(note);
+  }
+  if (ctx.week.syncing.has(session.id)) {
+    const sync = element("span", "fp-session-sync text-muted", "Saved on this device, syncing…");
+    sync.dataset.fpSessionSync = "";
+    item.append(sync);
+  }
+
+  // Lifecycle actions exist only while the session is PLANNED (§7.1). No Start (Task 7).
+  if (session.status === PlannedSessionStatus.PLANNED) {
+    const label = `${session.routineName} on ${formatDayLabel(session.localDate)}`;
+    const buttons = element("div", "fp-session-actions");
+    buttons.append(
+      occurrenceButton("move-session", "Move", `Move ${label}`, session.id, busy),
+      occurrenceButton("skip-session", "Skip", `Skip ${label}`, session.id, busy),
+      occurrenceButton("cancel-session", "Cancel session", `Cancel ${label}`, session.id, busy),
+      occurrenceButton("refresh-session", "Refresh from routine", `Refresh ${label} from its routine`, session.id, busy)
+    );
+    item.append(buttons);
   }
   return item;
 }
@@ -2080,5 +2132,471 @@ async function applyTemplate(ctx) {
     })
   };
   renderWeek(ctx);
+  loadWeek(ctx);
+}
+
+/* ===============================
+   PLANNED-SESSION ACTIONS (Task 6B; design §7.1, §8.3, §9.2, §15; D1, D2)
+   Move, skip, cancel, and refresh apply to PLANNED sessions only. Each starts
+   with a fresh getPlannedSession() and refuses when the session is missing,
+   invalid, or no longer PLANNED (then the week is reloaded). D2: there is no
+   transaction, so a session started on another device that this device has
+   not seen yet can still be changed here; that window is accepted.
+   - Move: updatePlannedSession(session, { localDate }) only; originalLocalDate stays.
+   - Skip / cancel: confirmed (D1, §15), terminal, setPlannedSessionStatus().
+   - Refresh: confirmed (§15). Fresh routine + exercises → buildSnapshotItems();
+     updatePlannedSession(session, { routineName, items }). The session keeps its
+     own routineId; archived routines are refused, archived exercises are kept (§6.3).
+   - Manual: any date, an active routine, a fresh snapshot, origin MANUAL, no
+     client ID (createManualPlannedSession). Never retried automatically.
+   One action, form, or read at a time; writes follow §9.2 (local first, then
+   acknowledgement), and the week is reloaded after every write.
+================================ */
+
+const PLANNED_ERROR_MESSAGES = Object.freeze({
+  [ErrorCategory.NOT_FOUND]: "The planned session no longer exists.",
+  [ErrorCategory.INVALID_DOCUMENT]: "The stored planned session could not be read.",
+  [ErrorCategory.INVALID_STATE]: "The session is no longer planned, so it cannot be changed."
+});
+
+/** `"Upper body A" on Wed 14 Oct` */
+export function sessionLabel(session) {
+  return `"${session.routineName}" on ${formatDayLabel(session.localDate)}`;
+}
+
+const countText = count => (count === 1 ? "1 exercise" : `${count} exercises`);
+
+/** Title, explanation, and button texts for a skip, cancel, or refresh confirmation. */
+export function confirmCopy(action) {
+  const label = sessionLabel(action.session);
+  if (action.kind === "skip") {
+    return {
+      title: `Skip ${label}?`,
+      text: "Skipping records that you did not train this planned session. It stays in your plan, marked Skipped, " +
+        "and can no longer be moved, refreshed, or started. This cannot be undone.",
+      confirm: "Skip session",
+      dismiss: "Keep session"
+    };
+  }
+  if (action.kind === "cancel") {
+    return {
+      title: `Cancel ${label}?`,
+      text: "Cancelling takes this session out of your plan. It stays visible, marked Cancelled, " +
+        "and can no longer be moved, refreshed, or started. This cannot be undone.",
+      confirm: "Cancel session",
+      dismiss: "Keep session"
+    };
+  }
+  const now = Object.keys(action.session.items).length;
+  const next = Object.keys(action.items).length;
+  return {
+    title: `Refresh ${label} from its routine?`,
+    text: `Its exercises and targets (${countText(now)}) will be replaced by the current version of the routine ` +
+      `"${action.routine.name}" (${countText(next)}), and the session will be named "${action.routine.name}". ` +
+      "Its date and status do not change. The routine and other sessions are not changed.",
+    confirm: "Refresh session",
+    dismiss: "Keep current version"
+  };
+}
+
+/** New MANUAL planned session (§6.6) for createManualPlannedSession(); no `id`. */
+export function manualSessionFrom({ localDate, routine, items }) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    origin: PlannedSessionOrigin.MANUAL,
+    templateSlotId: null,
+    weekStart: null,
+    localDate,
+    originalLocalDate: localDate,
+    routineId: routine.id,
+    routineName: routine.name,
+    items,
+    status: PlannedSessionStatus.PLANNED,
+    workoutSessionId: null
+  };
+}
+
+function setWeekNotice(ctx, kind, text) {
+  ctx.week.notice = { kind, text, details: [] };
+  renderWeek(ctx);
+}
+
+/* ---------- Fresh reads ---------- */
+
+/**
+ * Fresh read of a session shown as PLANNED; null (with a notice and a week
+ * reload) when it no longer exists, cannot be read, or is no longer PLANNED.
+ */
+async function readPlannedForAction(ctx, id) {
+  const week = ctx.week;
+  const known = week.sessions.find(entry => entry.id === id);
+  if (!known || known.status !== PlannedSessionStatus.PLANNED || isWeekBusy(week)) return null;
+  const label = sessionLabel(known);
+
+  week.reading = true;
+  renderWeek(ctx);
+  let loaded;
+  try {
+    loaded = await ctx.service.getPlannedSession(id);
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return null; }
+    console.error("Fitness Planner: reading planned session failed", error);
+    week.reading = false;
+    setWeekNotice(ctx, "error", `${label} could not be opened. ${errorMessage(error, PLANNED_ERROR_MESSAGES)}`);
+    return null;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return null; }
+  week.reading = false;
+
+  let problem = null;
+  if (loaded === null) problem = `${label} no longer exists.`;
+  else if (loaded.invalid === true) problem = `${label} could not be read, so it cannot be changed.`;
+  else if (loaded.status !== PlannedSessionStatus.PLANNED) {
+    problem = `${label} is now ${(STATUS_LABELS[loaded.status] ?? loaded.status).toLowerCase()}, so it can no longer be changed.`;
+  }
+  if (problem !== null) {
+    setWeekNotice(ctx, "error", problem);
+    loadWeek(ctx);
+    return null;
+  }
+  return loaded;
+}
+
+/**
+ * Fresh routine and exercises → `{ routine, items }`, or `{ problem }` when the
+ * routine is missing, unreadable, archived, or references a missing or
+ * unreadable exercise. Archived exercises stay usable (§6.3). Read errors reject.
+ */
+async function readRoutineSnapshot(ctx, routineId) {
+  const [routine, { docs }] = await Promise.all([ctx.service.getRoutine(routineId), ctx.service.listExercises()]);
+  if (routine === null) return { problem: "Its routine no longer exists." };
+  if (routine.invalid === true) return { problem: `Its routine could not be read (${routine.reason}).` };
+  if (routine.isArchived) return { problem: `The routine "${routine.name}" is archived, so it cannot be used.` };
+  try {
+    return { routine, items: buildSnapshotItems(routine, Object.fromEntries(docs.map(entry => [entry.id, entry]))) };
+  } catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    return { problem: `The routine "${routine.name}" cannot be used: ${friendlyMessage(error.message)} Fix the routine first.` };
+  }
+}
+
+/* ---------- Panels ---------- */
+
+function renderSessionPanels(ctx) {
+  const week = ctx.week;
+  const action = week.action;
+
+  const moving = action?.kind === "move";
+  show(part(ctx, "move-form"), moving);
+  part(ctx, "move-title").textContent = moving ? `Move ${sessionLabel(action.session)}` : "Move session";
+  part(ctx, "move-error").textContent = moving ? action.error ?? "" : "";
+  show(part(ctx, "move-error"), moving && action.error !== null);
+  if (moving && action.error !== null) part(ctx, "move-date").setAttribute("aria-invalid", "true");
+  else part(ctx, "move-date").removeAttribute("aria-invalid");
+
+  const confirming = action !== null && !moving;
+  show(part(ctx, "session-confirm"), confirming);
+  const copy = confirming ? confirmCopy(action) : { title: "", text: "", confirm: "", dismiss: "" };
+  part(ctx, "session-confirm-title").textContent = copy.title;
+  part(ctx, "session-confirm-text").textContent = copy.text;
+  part(ctx, "session-confirm-button").textContent = copy.confirm;
+  part(ctx, "session-confirm-cancel").textContent = copy.dismiss;
+  part(ctx, "session-confirm-error").textContent = confirming ? action.error ?? "" : "";
+  show(part(ctx, "session-confirm-error"), confirming && action.error !== null);
+
+  const manual = week.manual;
+  show(part(ctx, "manual-form"), manual !== null);
+  const offered = manual !== null ? renderManualPicker(ctx) : 0;
+  part(ctx, "manual-error").textContent = manual?.error ?? "";
+  show(part(ctx, "manual-error"), manual !== null && manual.error !== null);
+  part(ctx, "manual-submit").disabled = manual === null || manual.saving || offered === 0;
+}
+
+/** Active routines only. Keeps the current selection when it is still offered; returns the count. */
+function renderManualPicker(ctx) {
+  const select = part(ctx, "manual-routine");
+  const previous = select.value;
+  const active = [...ctx.routines.routines.values()]
+    .filter(routine => !routine.isArchived)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  select.replaceChildren(...active.map(routine => {
+    const option = element("option", "", routine.name);
+    option.value = routine.id;
+    return option;
+  }));
+  if (active.some(routine => routine.id === previous)) select.value = previous;
+  show(select, active.length > 0);
+  show(part(ctx, "manual-empty"), active.length === 0);
+  return active.length;
+}
+
+function closeSessionAction(ctx) {
+  ctx.week.action = null;
+  renderWeek(ctx);
+}
+
+/* ---------- Write states (§9.2) ---------- */
+
+/**
+ * The week was updated locally; `write` settles on server acknowledgement. A
+ * rejection means the change was not saved: report it, run `onFailure` with
+ * the message (to restore the user's input), and reload the week.
+ */
+function followSessionWrite(ctx, id, write, { saved, failed, onFailure }) {
+  const week = ctx.week;
+  week.syncing.set(id, (week.syncing.get(id) ?? 0) + 1);
+  const settleWrite = () => {
+    const remaining = week.syncing.get(id) - 1;
+    if (remaining > 0) week.syncing.set(id, remaining);
+    else week.syncing.delete(id);
+  };
+
+  write.then(() => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    settleWrite();
+    setWeekNotice(ctx, "info", saved);
+  }, error => {
+    console.error("Fitness Planner: planned-session write failed", error);
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    settleWrite();
+    const message = `${failed} ${errorMessage(error, PLANNED_ERROR_MESSAGES)}`;
+    setWeekNotice(ctx, "error", message);
+    onFailure?.(message);
+    loadWeek(ctx);
+  });
+}
+
+/* ---------- Move ---------- */
+
+async function beginMove(ctx, id) {
+  const session = await readPlannedForAction(ctx, id);
+  if (session) showMove(ctx, session, session.localDate);
+}
+
+function showMove(ctx, session, date, error = null) {
+  ctx.week.action = { kind: "move", session, error };
+  part(ctx, "move-date").value = date;
+  renderWeek(ctx);
+  part(ctx, "move-date").focus();
+}
+
+function saveMove(ctx) {
+  const week = ctx.week;
+  const action = week.action;
+  if (action?.kind !== "move") return;
+  const session = action.session;
+  const date = part(ctx, "move-date").value.trim();
+  if (!isValidLocalDate(date)) {
+    action.error = "Enter a valid date.";
+    renderWeek(ctx);
+    return;
+  }
+  if (date === session.localDate) {
+    action.error = `Choose a different date. The session is already on ${formatDayLabel(date)}.`;
+    renderWeek(ctx);
+    return;
+  }
+
+  let result;
+  try {
+    result = ctx.service.updatePlannedSession(session, { localDate: date });
+  } catch (error) {
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: moving planned session failed", error);
+    action.error = `The session was not moved. ${errorMessage(error, PLANNED_ERROR_MESSAGES)}`;
+    renderWeek(ctx);
+    return;
+  }
+
+  // Closing the form makes a second submit a no-op.
+  week.action = null;
+  const name = `"${session.routineName}"`;
+  week.notice = { kind: "info", text: `${name} moved to ${formatDayLabel(date)}. Saved on this device, syncing…`, details: [] };
+  followSessionWrite(ctx, result.id, result.write, {
+    saved: `${name} moved from ${formatDayLabel(session.localDate)} to ${formatDayLabel(date)}.`,
+    failed: `${name} was not moved.`,
+    onFailure: message => { if (!isWeekBusy(week)) showMove(ctx, session, date, message); }
+  });
+  loadWeek(ctx);
+}
+
+/* ---------- Skip, cancel, refresh (confirmed) ---------- */
+
+async function beginStatusChange(ctx, id, kind) {
+  const session = await readPlannedForAction(ctx, id);
+  if (!session) return;
+  openConfirm(ctx, { kind, session, error: null });
+}
+
+async function beginRefresh(ctx, id) {
+  const session = await readPlannedForAction(ctx, id);
+  if (!session) return;
+  const week = ctx.week;
+  const label = sessionLabel(session);
+
+  week.reading = true;
+  renderWeek(ctx);
+  let snapshot;
+  try {
+    snapshot = await readRoutineSnapshot(ctx, session.routineId);
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    console.error("Fitness Planner: reading routine for refresh failed", error);
+    week.reading = false;
+    setWeekNotice(ctx, "error", `${label} cannot be refreshed. Its routine could not be read. ${errorMessage(error, ROUTINE_ERROR_MESSAGES)}`);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  week.reading = false;
+  if (snapshot.problem) {
+    setWeekNotice(ctx, "error", `${label} cannot be refreshed. ${snapshot.problem}`);
+    return;
+  }
+  openConfirm(ctx, { kind: "refresh", session, routine: snapshot.routine, items: snapshot.items, error: null });
+}
+
+function openConfirm(ctx, action) {
+  ctx.week.action = action;
+  renderWeek(ctx);
+  part(ctx, "session-confirm-cancel").focus();
+}
+
+const STATUS_CHANGE = Object.freeze({
+  skip: { to: PlannedSessionStatus.SKIPPED, done: "skipped", notDone: "was not skipped" },
+  cancel: { to: PlannedSessionStatus.CANCELLED, done: "cancelled", notDone: "was not cancelled" }
+});
+
+function confirmSessionAction(ctx) {
+  const week = ctx.week;
+  const action = week.action;
+  if (action === null || action.kind === "move") return;
+  const { session } = action;
+  const label = sessionLabel(session);
+  const change = STATUS_CHANGE[action.kind];
+
+  let result;
+  try {
+    result = change
+      ? ctx.service.setPlannedSessionStatus(session, change.to, new Date())
+      // The session keeps its own routineId; only the snapshot fields are replaced.
+      : ctx.service.updatePlannedSession(session, { routineName: action.routine.name, items: action.items });
+  } catch (error) {
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: planned-session action failed", error);
+    action.error = `${label} ${change ? change.notDone : "was not refreshed"}. ${errorMessage(error, PLANNED_ERROR_MESSAGES)}`;
+    renderWeek(ctx);
+    return;
+  }
+
+  // Closing the confirmation makes a second click a no-op.
+  week.action = null;
+  const done = change ? change.done : "refreshed from its routine";
+  week.notice = { kind: "info", text: `${label} ${done}. Saved on this device, syncing…`, details: [] };
+  followSessionWrite(ctx, result.id, result.write, {
+    saved: `${label} ${done}.`,
+    failed: `${label} ${change ? change.notDone : "was not refreshed"}.`
+  });
+  loadWeek(ctx);
+}
+
+/* ---------- Manual planned session ---------- */
+
+/** Opens the form for `date` after reloading routines, so the picker is current. */
+async function openManual(ctx, date) {
+  const week = ctx.week;
+  if (isWeekBusy(week) || !isValidLocalDate(date)) return;
+  week.reading = true;
+  renderWeek(ctx);
+  await loadRoutines(ctx);
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  week.reading = false;
+  const routines = ctx.routines;
+  if (!routines.loaded || routines.loadError !== null) {
+    setWeekNotice(ctx, "error", "Routines could not be loaded, so a session cannot be added. Retry in Routines.");
+    return;
+  }
+  showManual(ctx, { date, routineId: null });
+}
+
+function showManual(ctx, { date, routineId }, error = null) {
+  ctx.week.manual = { saving: false, error };
+  part(ctx, "manual-date").value = date;
+  renderManualPicker(ctx);
+  if (routineId !== null) part(ctx, "manual-routine").value = routineId;
+  renderWeek(ctx);
+  part(ctx, "manual-date").focus();
+}
+
+function closeManual(ctx) {
+  ctx.week.manual = null;
+  renderWeek(ctx);
+}
+
+/**
+ * Validates the form, re-reads the routine and exercises for a current
+ * snapshot, and creates the session once. `saving` blocks a second submit
+ * while the reads run; the form closes once the write is applied locally.
+ */
+async function saveManual(ctx) {
+  const week = ctx.week;
+  const manual = week.manual;
+  if (!manual || manual.saving) return;
+  const date = part(ctx, "manual-date").value.trim();
+  const routineId = part(ctx, "manual-routine").value;
+  const known = ctx.routines.routines.get(routineId);
+  if (!isValidLocalDate(date)) {
+    manual.error = "Enter a valid date.";
+    renderWeek(ctx);
+    return;
+  }
+  if (!known || known.isArchived) {
+    manual.error = "Choose an active routine.";
+    renderWeek(ctx);
+    return;
+  }
+
+  manual.saving = true;
+  manual.error = null;
+  renderWeek(ctx);
+  let snapshot;
+  try {
+    snapshot = await readRoutineSnapshot(ctx, routineId);
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    console.error("Fitness Planner: reading routine for a manual session failed", error);
+    if (week.manual !== manual) return;
+    manual.saving = false;
+    manual.error = `The session was not added. The routine could not be read. ${errorMessage(error, ROUTINE_ERROR_MESSAGES)}`;
+    renderWeek(ctx);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  if (week.manual !== manual) return; // closed meanwhile
+  if (snapshot.problem) {
+    manual.saving = false;
+    manual.error = `The session was not added. ${snapshot.problem}`;
+    renderWeek(ctx);
+    return;
+  }
+
+  const planned = manualSessionFrom({ localDate: date, routine: snapshot.routine, items: snapshot.items });
+  let result;
+  try {
+    result = ctx.service.createManualPlannedSession(planned);
+  } catch (error) {
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: creating manual session failed", error);
+    manual.saving = false;
+    manual.error = `The session was not added. ${errorMessage(error, PLANNED_ERROR_MESSAGES)}`;
+    renderWeek(ctx);
+    return;
+  }
+
+  week.manual = null;
+  const what = `"${planned.routineName}" on ${formatDayLabel(date)}`;
+  week.notice = { kind: "info", text: `${what} added. Saved on this device, syncing…`, details: [] };
+  followSessionWrite(ctx, result.id, result.write, {
+    saved: `${what} added.`,
+    failed: `${what} was not added.`,
+    // Not idempotent (§9.2): never retried. The form is reopened with the entered values.
+    onFailure: message => { if (!isWeekBusy(week)) showManual(ctx, { date, routineId }, message); }
+  });
   loadWeek(ctx);
 }

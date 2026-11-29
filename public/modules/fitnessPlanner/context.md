@@ -1,6 +1,6 @@
 # Fitness Planner – Module Context
 
-Last updated: 2026-11-29 (after Task 6A)
+Last updated: 2026-11-29 (after Task 6B; Task 6 complete)
 
 Records the conventions as implemented and deliberate deviations. The design
 (`technical_design_and_implementation_plan.md`, v1.1) is not repeated here.
@@ -13,10 +13,10 @@ Records the conventions as implemented and deliberate deviations. The design
 |---|---|
 | `fitnessPlanner.engine.js` | Pure domain engine (Task 2). No Firebase/DOM imports. |
 | `fitnessPlanner.service.js` | Firestore boundary (Task 3). `createFitnessService({ db, uid })`. |
-| `fitnessPlanner.html` | Module shell (Task 4), exercise library (Task 4B), routines (Task 5), weekly template and week plan (Task 6A) markup: stylesheet link first, `#fitness-planner.fp` root. Sections are stacked; no tabs. |
-| `fitnessPlanner.js` | UI controller: `init()`, module context, delegated events (Task 4); exercise library (Task 4B); routines (Task 5); weekly template, week view, apply-to-week (Task 6A). |
+| `fitnessPlanner.html` | Module shell (Task 4), exercise library (Task 4B), routines (Task 5), weekly template and week plan (Task 6A), and planned-session action forms (Task 6B) markup: stylesheet link first, `#fitness-planner.fp` root. Sections are stacked; no tabs. |
+| `fitnessPlanner.js` | UI controller: `init()`, module context, delegated events (Task 4); exercise library (Task 4B); routines (Task 5); weekly template, week view, apply-to-week (Task 6A); move, skip, cancel, refresh, manual sessions (Task 6B). |
 | `fitnessPlanner.css` | Module styles, every selector under `.fp`. |
-| `tests/fitnessPlanner/*.test.mjs` | `node:test` suites. `module-harness.mjs` stubs the browser imports and builds a minimal DOM from the real HTML; `module-foundation.test.mjs`, `exercise-library.test.mjs`, `routines.test.mjs`, and `weekly-planning.test.mjs` cover the controller; the rest cover the engine. The fake service also covers the weekly template and planned-session list/apply (apply runs the real `planTemplateApplication`). `weekly-planning.test.mjs` fixes "today" with `node:test`'s `mock.timers` (`Date` only). |
+| `tests/fitnessPlanner/*.test.mjs` | `node:test` suites. `module-harness.mjs` stubs the browser imports and builds a minimal DOM from the real HTML; `module-foundation.test.mjs`, `exercise-library.test.mjs`, `routines.test.mjs`, `weekly-planning.test.mjs`, and `session-actions.test.mjs` cover the controller; the rest cover the engine. The fake service also covers the weekly template and planned sessions (list, apply via the real `planTemplateApplication`, get, update, status, manual create; writes mirror the service guards and merge like `updateDoc`). The planning suites fix "today" with `node:test`'s `mock.timers` (`Date` only). |
 
 Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.html`. The router is unchanged.
 
@@ -64,7 +64,7 @@ Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.ht
 - **Week:** `ctx.week.weekStart` starts at `weekStartOf(todayLocal(new Date()))` and moves by `addDays(±7)`; "This week" recomputes it. The seven days come from `weekDates()`; labels use `parseLocalDate`/`isoWeekday` with fixed English names. No other date logic.
 - **Reads:** `listPlannedSessions(weekStart, weekStart + 6)` per week, guarded by `loadSeq`; navigating clears the shown sessions first. Invalid records are listed by ID and reason, never rendered or rewritten. There is no subscription and no `fromCache` notice (the list method returns none; same as deviation 6).
 - **Display:** sessions sit on their current `localDate`, sorted by `routineName` (`localeCompare`), then ID. Status badges for every status; SKIPPED and CANCELLED are muted (struck-through name) and stay visible. "Moved from <day>" (`localDate !== originalLocalDate`) and "Missed" (PLANNED and `localDate` < today) are derived on every render and never stored; nothing changes status automatically. A "Manual" badge marks `origin: MANUAL`.
-- **No actions in 6A:** sessions have no buttons. STARTED, COMPLETED, and ABANDONED are read-only, and there is no Start control (Task 7).
+- **Actions:** only PLANNED sessions have buttons (Move, Skip, Cancel session, Refresh from routine; Task 6B). STARTED, COMPLETED, ABANDONED, SKIPPED, and CANCELLED have none. Each day has an Add button for a manual session. There is no Start control (Task 7).
 
 ## Apply-to-week (Task 6A)
 
@@ -72,6 +72,16 @@ Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.ht
 - The result notice names the week applied to (also after navigating meanwhile): created, "already planned and kept" (`skippedExisting`), and "could not be created" with one line per slot (weekday · routine: reason, including the engine message for `ROUTINE_INVALID`). The week is reloaded afterwards.
 - Errors: `unavailable` → "needs an internet connection … Nothing was created"; `NOT_FOUND` / `INVALID_DOCUMENT` → reported and the template is reloaded; others use the shared messages.
 - **Limitation:** the service resolves only after the server acknowledges the batch. If the connection drops after its server reads, the batch is queued and the button stays on "Applying…" until reconnection (the sessions are already in the local cache). Navigating away drops the result (`alive()` guard).
+
+## Planned-session actions (Task 6B)
+
+- **State:** `ctx.week` adds `reading` (a fresh read is in flight), `action` (`{ kind: "move" | "skip" | "cancel" | "refresh", session, routine?, items?, error }`), `manual` (`{ saving, error }`), and `syncing` (id → unacknowledged writes, shown as "Saved on this device, syncing…" on the row). Only one action, form, or read at a time: every session button and every Add button is disabled meanwhile.
+- **Fresh read (D2):** every action starts with `getPlannedSession(id)`. Missing, invalid, or no-longer-PLANNED sessions are refused with a notice naming the session, and the week is reloaded, so the buttons follow the new status. There is no transaction: a session started on another device that this device has not seen can still be moved, skipped, cancelled, or refreshed here. Skipping or cancelling it would leave an invalid planned session (status SKIPPED/CANCELLED with a `workoutSessionId`). This is the accepted D2 limitation. It becomes reachable once Task 7 adds starting.
+- **Move:** a date input (any valid date, inside or outside the shown week). The same date and invalid dates are refused locally. Writes `updatePlannedSession(session, { localDate })` only; `originalLocalDate`, `weekStart`, IDs, snapshot, and unknown fields are unchanged. A rejected write reopens the form with the entered date.
+- **Skip / cancel:** a confirmation names the session (`"Routine" on Day DD Mon`) and says it cannot be undone (D1, §15). Skip means "you did not train it"; cancel means "taken out of the plan". Both are terminal, call `setPlannedSessionStatus(session, SKIPPED | CANCELLED, new Date())`, and stay visible, muted, with no actions.
+- **Refresh:** after the fresh session read, the session's own `routineId` and all exercises are read fresh (`getRoutine` + `listExercises`) and the snapshot is built with `buildSnapshotItems`. Refused (no confirmation shown) when the routine is missing, unreadable, archived, or references a missing or unreadable exercise. Archived exercises are kept (§6.3). The confirmation names the session and routine and gives the exercise counts before and after. Writes `updatePlannedSession(session, { routineName, items })`; `routineId` is never sent and the routine and other sessions are not touched.
+- **Manual session:** the day's Add button opens the form with that date (any date can be entered). Routines are reloaded first, and the picker lists active routines only. On submit, the routine and exercises are re-read and snapshotted, then `createManualPlannedSession(manualSessionFrom(...))` is called once: `origin: MANUAL`, `templateSlotId`/`weekStart` null, `originalLocalDate = localDate`, PLANNED, `workoutSessionId: null`, no `id`. `saving` blocks a second submit during the reads; closing the form meanwhile drops the result. Refusals keep the form and its values. A rejected write is never retried; it reopens the form with the entered date and routine.
+- **After every write:** a notice ("… Saved on this device, syncing…" → "…" / "… was not …"), then a week reload. A rejection is reverted by Firestore, so the reload shows the stored state.
 
 ## Service conventions
 
@@ -91,6 +101,7 @@ Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.ht
 | Collection reads and queries | Yes (served from cache, possibly incomplete) |
 | Single-document reads | Yes when cached; a never-cached document rejects with `unavailable` (SDK behaviour) |
 | `applyWeeklyTemplate` | **No** – server reads by design (§8.2) |
+| Move, skip, cancel, refresh, manual session (Task 6B) | Writes queue offline; they need the fresh reads first, which work offline only when the planned session, the routine, and the exercises are already in the local cache |
 
 Batches: planned start (workout set + planned update), complete, abandon, apply template. No transactions.
 
@@ -105,7 +116,7 @@ Batches: planned start (workout set + planned update), complete, abandon, apply 
 
 ## Next task
 
-Task 6B — session actions in the week view (design §20, Task 6 remainder): move, skip (with confirmation, D1), cancel (with confirmation), manual planned sessions, and refresh from routine (with confirmation). Each action starts with a fresh `getPlannedSession()` and refuses if the session is no longer PLANNED (D2: the remaining cross-device window is an accepted limitation). Use `updatePlannedSession`, `setPlannedSessionStatus`, and `createManualPlannedSession`; refresh builds the snapshot with the engine's `buildSnapshotItems` from `getRoutine` + `listExercises`. Task 6A is implemented; its browser checks are listed below. The technical design is the source of truth for scope and architecture; this file records implementation status and conventions only.
+Task 7 — live logging and completion (design §20): planned and unplanned start, set logging with write states, add exercise, remove set, completion summary and batch, abandon. Planned start uses `startPlannedWorkout`; the Start control belongs on PLANNED (and resume on STARTED) sessions in the week view. Task 6 (6A and 6B) is implemented; its browser checks are listed below. The technical design is the source of truth for scope and architecture; this file records implementation status and conventions only.
 
 ## Manual verification still required
 
@@ -125,4 +136,5 @@ Nothing below has been run in a browser.
 - **Weekly template (Task 6A):** create a template with two slots on one day and one on another; confirm archived routines are not in the picker; reorder within a day; save, reload the page, and confirm slot IDs, weekdays, and orders (Firebase console) are unchanged and `createdAt` is kept on a second save; remove a routine's availability (e.g. archive it in the console) and confirm its slot is labelled and kept; corrupt the template document in the console (e.g. `weekday: 9`) and confirm the reason is shown, Edit is hidden, and the document is not rewritten.
 - **Week view (Task 6A):** today's week opens with today marked; Previous/Next/This week across a month end and the DST change; confirm the `localDate` range query raises no missing-index error; a session moved in the console shows "Moved from …" on its new day; a past PLANNED session shows "Missed"; SKIPPED/CANCELLED appear muted.
 - **Apply (Task 6A):** apply to the current week (sessions appear); apply again (nothing created, all kept); move one session in the console and apply again (not recreated); apply to a past week; DevTools offline → apply shows the connection message and creates nothing; save the template and confirm Apply is disabled until it has synced; navigate away during an apply and back (no errors).
+- **Session actions (Task 6B):** move a session to another day in the week and to a date in another week; confirm in the Firebase console that only `localDate` (and `updatedAt`) changed and `originalLocalDate` is kept; skip and cancel one each, check the confirmations name the session, that dismissing writes nothing, and that the sessions stay visible and muted with no buttons; edit a routine (rename, change targets), then refresh a session from it and confirm `items`/`routineName` changed while `routineId`, dates, and status did not, and that other sessions and the routine are unchanged; archive a routine in the console and confirm refresh and manual creation are refused; add a manual session and check its document shape (MANUAL, auto-ID, `originalLocalDate = localDate`, `workoutSessionId: null`); with DevTools offline, move/skip/cancel a session that was loaded online (syncing → saved on reconnect); change a session's status in the console, then try an action (refused, week reloads); navigate away and back several times and confirm one write per action; reload after each action to confirm persistence.
 - **Regression (shared cache, Task 3A):** playlists load and write; daily plan behaviour observed (cache-then-server snapshot race); Side Quests loads.
