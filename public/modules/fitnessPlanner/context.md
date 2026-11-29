@@ -1,6 +1,6 @@
 # Fitness Planner – Module Context
 
-Last updated: 2026-11-08 (after Task 5)
+Last updated: 2026-11-29 (after Task 6A)
 
 Records the conventions as implemented and deliberate deviations. The design
 (`technical_design_and_implementation_plan.md`, v1.1) is not repeated here.
@@ -13,10 +13,10 @@ Records the conventions as implemented and deliberate deviations. The design
 |---|---|
 | `fitnessPlanner.engine.js` | Pure domain engine (Task 2). No Firebase/DOM imports. |
 | `fitnessPlanner.service.js` | Firestore boundary (Task 3). `createFitnessService({ db, uid })`. |
-| `fitnessPlanner.html` | Module shell (Task 4), exercise library (Task 4B), and routines (Task 5) markup: stylesheet link first, `#fitness-planner.fp` root. |
-| `fitnessPlanner.js` | UI controller: `init()`, module context, delegated events (Task 4); exercise library (Task 4B); routines (Task 5). |
+| `fitnessPlanner.html` | Module shell (Task 4), exercise library (Task 4B), routines (Task 5), weekly template and week plan (Task 6A) markup: stylesheet link first, `#fitness-planner.fp` root. Sections are stacked; no tabs. |
+| `fitnessPlanner.js` | UI controller: `init()`, module context, delegated events (Task 4); exercise library (Task 4B); routines (Task 5); weekly template, week view, apply-to-week (Task 6A). |
 | `fitnessPlanner.css` | Module styles, every selector under `.fp`. |
-| `tests/fitnessPlanner/*.test.mjs` | `node:test` suites. `module-harness.mjs` stubs the browser imports and builds a minimal DOM from the real HTML; `module-foundation.test.mjs`, `exercise-library.test.mjs`, and `routines.test.mjs` cover the controller; the rest cover the engine. |
+| `tests/fitnessPlanner/*.test.mjs` | `node:test` suites. `module-harness.mjs` stubs the browser imports and builds a minimal DOM from the real HTML; `module-foundation.test.mjs`, `exercise-library.test.mjs`, `routines.test.mjs`, and `weekly-planning.test.mjs` cover the controller; the rest cover the engine. The fake service also covers the weekly template and planned-session list/apply (apply runs the real `planTemplateApplication`). `weekly-planning.test.mjs` fixes "today" with `node:test`'s `mock.timers` (`Date` only). |
 
 Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.html`. The router is unchanged.
 
@@ -27,7 +27,7 @@ Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.ht
 - **Subscriptions:** pass every unsubscribe through `ctx.track(fn)`. `dispose()` calls each one once (one failing does not stop the rest). `track()` on an already disposed context releases the subscription immediately.
 - **Async guard:** after every `await` and at the start of every snapshot callback, `if (!ctx.alive()) { ctx.dispose(); return; }`.
 - **Identity:** `init()` resolves `uid` once (`auth.currentUser`, else `getCurrentUser()`). No user means an error state and no service. Initialization errors render the error state instead of rejecting, because the router does not await `init()`.
-- **Markup check:** before any rendering or service call, `init()` checks that every hook in `SHELL_PARTS`, `LIBRARY_PARTS`, `ROUTINE_PARTS`, and the form fields exists. Outdated markup (e.g. a cached older `fitnessPlanner.html` arriving with newer JS) shows a reload message instead of throwing. Add new hooks to these lists. `firebase.json` serves `/modules/**` and `/js/**` with `Cache-Control: no-cache` so HTML and JS revalidate together.
+- **Markup check:** before any rendering or service call, `init()` checks that every hook in `SHELL_PARTS`, `LIBRARY_PARTS`, `ROUTINE_PARTS`, `TEMPLATE_PARTS`, `WEEK_PARTS`, and the form fields exists. Outdated markup (e.g. a cached older `fitnessPlanner.html` arriving with newer JS) shows a reload message instead of throwing. Add new hooks to these lists (a test in `exercise-library.test.mjs` enforces it and names every list). `firebase.json` serves `/modules/**` and `/js/**` with `Cache-Control: no-cache` so HTML and JS revalidate together.
 - **Rendering:** static markup lives in the HTML; JS fills dynamic text with `textContent` and toggles the shared `.hidden` class. Shell regions are found with `root.querySelector("[data-fp-<name>]")`, not global IDs.
 
 ## Exercise library conventions (Task 4B)
@@ -49,6 +49,29 @@ Navigation: one sidebar button `data-route="fitnessPlanner"` in `public/index.ht
 - **O6 (Task 5 side):** the picker lists active exercises only; `addOccurrence` re-checks `isArchived`; a save is refused locally when an item added in the current edit references an exercise archived since. Existing items whose exercise was archived later are kept, labelled "Archived exercise", and stay editable/movable/removable — `validateRoutine` and `buildSnapshotItems` accept archived exercises, and O6 restricts only new items. An item's exercise cannot be swapped (remove and add instead).
 - **Unresolved references:** items whose exercise is missing or unreadable are labelled ("Missing"/"Unreadable") and kept; the engine refuses the save (`Exercise not found`) until the user removes them. Nothing is removed automatically.
 - **Routine `isArchived`:** no archive action exists in Task 5. A stored archived routine is badged and its flag is preserved on edit.
+
+## Weekly template conventions (Task 6A)
+
+- **Decisions applied:** D3 – an invalid stored template is shown with its reason (`Reason: …`), the Edit button is hidden, and it is never edited, applied, or rewritten; the user must fix the document outside the app. D4 – slots can only be added, removed, and reordered within their weekday; a slot's weekday and routine have no control.
+- **State:** `ctx.template` holds the valid template (or `null` when none is stored), the invalid record, load state (`loadSeq`), `opening`, the editor (`{ loaded, slots, error }`), and `syncing` (unacknowledged writes). One editor or editor read at a time.
+- **Reads:** `getWeeklyTemplate()` on entry. Opening the editor reads a fresh copy and reloads routines in parallel; it refuses to open if routines cannot be loaded or the fresh copy is invalid.
+- **Slot IDs:** `newSlot()` uses `createLocalId(randomLocalId)`, retried only on a collision within the template, and never changes afterwards. A new slot's `order` is `max(order on that weekday) + 1`; moving swaps `order` with the neighbour on the same weekday; removing leaves every other `order` as stored. Removing and re-adding a slot gives it a new `slotId`, so re-applying to an already-applied week then adds a session for it (§8.2 behaviour, accepted with D4).
+- **Writes:** create = `{ schemaVersion: 1, slots }` (no `id`); edit = `{ ...loaded, slots }` with each existing slot `{ ...loadedSlot, slotId, weekday, routineId, order }`, so `createdAt` and unknown fields survive. Validation errors naming `slots[i]` are shown on that slot and on the form. Write states mirror routines: syncing → saved; a rejected write shows the error, reopens the editor with the user's slots (if none is open), and reloads.
+- **Routine references:** the picker lists active (non-archived, valid) routines by name. Existing slots whose routine is archived, missing, or unreadable are kept and labelled ("Archived routine", "Missing", "Unreadable") with a note that applying skips them. `validateWeeklyTemplate` does not check that routines exist, so these slots save normally.
+
+## Week view conventions (Task 6A)
+
+- **Week:** `ctx.week.weekStart` starts at `weekStartOf(todayLocal(new Date()))` and moves by `addDays(±7)`; "This week" recomputes it. The seven days come from `weekDates()`; labels use `parseLocalDate`/`isoWeekday` with fixed English names. No other date logic.
+- **Reads:** `listPlannedSessions(weekStart, weekStart + 6)` per week, guarded by `loadSeq`; navigating clears the shown sessions first. Invalid records are listed by ID and reason, never rendered or rewritten. There is no subscription and no `fromCache` notice (the list method returns none; same as deviation 6).
+- **Display:** sessions sit on their current `localDate`, sorted by `routineName` (`localeCompare`), then ID. Status badges for every status; SKIPPED and CANCELLED are muted (struck-through name) and stay visible. "Moved from <day>" (`localDate !== originalLocalDate`) and "Missed" (PLANNED and `localDate` < today) are derived on every render and never stored; nothing changes status automatically. A "Manual" badge marks `origin: MANUAL`.
+- **No actions in 6A:** sessions have no buttons. STARTED, COMPLETED, and ABANDONED are read-only, and there is no Start control (Task 7).
+
+## Apply-to-week (Task 6A)
+
+- Applies to the selected week, past weeks included, through `applyWeeklyTemplate(weekStart)` (no new service or engine contract). It is disabled, with the reason shown, while the template is loading, failed to load, absent, invalid, has an unacknowledged save, or an apply is running. It is never retried automatically.
+- The result notice names the week applied to (also after navigating meanwhile): created, "already planned and kept" (`skippedExisting`), and "could not be created" with one line per slot (weekday · routine: reason, including the engine message for `ROUTINE_INVALID`). The week is reloaded afterwards.
+- Errors: `unavailable` → "needs an internet connection … Nothing was created"; `NOT_FOUND` / `INVALID_DOCUMENT` → reported and the template is reloaded; others use the shared messages.
+- **Limitation:** the service resolves only after the server acknowledges the batch. If the connection drops after its server reads, the batch is queued and the button stays on "Applying…" until reconnection (the sessions are already in the local cache). Navigating away drops the result (`alive()` guard).
 
 ## Service conventions
 
@@ -82,7 +105,7 @@ Batches: planned start (workout set + planned update), complete, abandon, apply 
 
 ## Next task
 
-Task 6 — Weekly template and planning (design §20). Task 5 is implemented; its browser checks are listed below. Template slots need `slotId`s from `createLocalId`; reuse the controller's `randomLocalId` source. The technical design is the source of truth for scope and architecture; this file records implementation status and conventions only.
+Task 6B — session actions in the week view (design §20, Task 6 remainder): move, skip (with confirmation, D1), cancel (with confirmation), manual planned sessions, and refresh from routine (with confirmation). Each action starts with a fresh `getPlannedSession()` and refuses if the session is no longer PLANNED (D2: the remaining cross-device window is an accepted limitation). Use `updatePlannedSession`, `setPlannedSessionStatus`, and `createManualPlannedSession`; refresh builds the snapshot with the engine's `buildSnapshotItems` from `getRoutine` + `listExercises`. Task 6A is implemented; its browser checks are listed below. The technical design is the source of truth for scope and architecture; this file records implementation status and conventions only.
 
 ## Manual verification still required
 
@@ -99,4 +122,7 @@ Nothing below has been run in a browser.
 - **Module foundation (Task 4):** Fitness Planner opens with no console errors; `fitnessPlanner.css` applies (assumption §19.3, `<link>` injected through `innerHTML`); navigate away and back several times without errors or duplicate handling; the other modules still load.
 - **Exercise library (Task 4B):** active exercises load; create, edit, and archive one (confirmation names it); it moves to Archived with no actions; reload and confirm the changes persisted; navigate away and back several times and confirm no duplicate writes (Firebase console) or doubled handling; offline create shows "syncing" and completes on reconnect.
 - **Routines (Task 5):** create a routine (empty, then with exercises); confirm archived exercises are not in the picker; add the same exercise twice; set targets including weight; reorder and remove; save, reload the page, and confirm order, targets, and occurrence IDs (Firebase console) are unchanged; edit again and confirm `createdAt` is unchanged; archive an exercise used by a routine and confirm the routine still shows and saves it; navigate away and back several times and confirm one write per save.
+- **Weekly template (Task 6A):** create a template with two slots on one day and one on another; confirm archived routines are not in the picker; reorder within a day; save, reload the page, and confirm slot IDs, weekdays, and orders (Firebase console) are unchanged and `createdAt` is kept on a second save; remove a routine's availability (e.g. archive it in the console) and confirm its slot is labelled and kept; corrupt the template document in the console (e.g. `weekday: 9`) and confirm the reason is shown, Edit is hidden, and the document is not rewritten.
+- **Week view (Task 6A):** today's week opens with today marked; Previous/Next/This week across a month end and the DST change; confirm the `localDate` range query raises no missing-index error; a session moved in the console shows "Moved from …" on its new day; a past PLANNED session shows "Missed"; SKIPPED/CANCELLED appear muted.
+- **Apply (Task 6A):** apply to the current week (sessions appear); apply again (nothing created, all kept); move one session in the console and apply again (not recreated); apply to a past week; DevTools offline → apply shows the connection message and creates nothing; save the template and confirm Apply is disabled until it has synced; navigate away during an apply and back (no errors).
 - **Regression (shared cache, Task 3A):** playlists load and write; daily plan behaviour observed (cache-then-server snapshot race); Side Quests loads.

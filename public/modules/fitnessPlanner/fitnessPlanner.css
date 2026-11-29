@@ -268,3 +268,151 @@
     margin: 4px 0 12px 0;
     font-size: 0.9rem;
 }
+
+/* --- Weekly template and week plan (Task 6A) --- */
+
+.fp .fp-template h3,
+.fp .fp-week h3 {
+    margin: 0;
+}
+
+.fp .fp-section-intro {
+    margin: 0 0 var(--space) 0;
+    font-size: 0.9rem;
+}
+
+.fp .fp-template-days,
+.fp .fp-week-days,
+.fp .fp-slot-list,
+.fp .fp-session-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.fp .fp-template-day {
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.fp .fp-template-day h5 {
+    margin: 0 0 4px 0;
+    font-size: 0.95rem;
+}
+
+.fp .fp-day-empty {
+    margin: 0;
+    font-size: 0.9rem;
+}
+
+.fp .fp-slot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+}
+
+.fp .fp-slot-note {
+    flex-basis: 100%;
+    margin: 0;
+    font-size: 0.9rem;
+}
+
+.fp .fp-slot-invalid .fp-exercise-name {
+    color: var(--color-danger);
+}
+
+.fp .fp-week-nav,
+.fp .fp-week-apply {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: var(--space);
+}
+
+.fp .fp-week-label {
+    margin: 0;
+    font-weight: 600;
+}
+
+.fp .fp-week-apply p {
+    margin: 0;
+    font-size: 0.9rem;
+    flex: 1 1 16rem;
+}
+
+.fp .fp-notice ul {
+    margin: 4px 0 0 0;
+    padding-left: 1.25rem;
+}
+
+.fp .fp-notice p {
+    margin: 0;
+}
+
+.fp .fp-week-days {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(11rem, 100%), 1fr));
+    gap: 12px;
+}
+
+.fp .fp-day {
+    padding: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--radius);
+    min-width: 0;
+}
+
+.fp .fp-day-today {
+    border-color: var(--accent);
+}
+
+.fp .fp-day-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 8px 0;
+    font-size: 0.95rem;
+}
+
+.fp .fp-session {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.fp .fp-session:first-child {
+    border-top: none;
+    padding-top: 0;
+}
+
+.fp .fp-session-name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.fp .fp-session-meta {
+    font-size: 0.85rem;
+}
+
+.fp .fp-session-muted {
+    opacity: 0.6;
+}
+
+.fp .fp-session-muted .fp-session-name {
+    text-decoration: line-through;
+}
+
+.fp .fp-session-muted .fp-status {
+    color: var(--text-muted);
+}
+
+.fp .fp-status-completed {
+    color: var(--color-success);
+}

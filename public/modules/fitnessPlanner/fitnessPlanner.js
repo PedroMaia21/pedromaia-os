@@ -9,7 +9,11 @@
 import { auth, db } from "../../js/firebase.js";
 import { getCurrentUser } from "../../js/auth.js";
 import { createFitnessService, classifyError, ErrorCategory } from "./fitnessPlanner.service.js";
-import { SCHEMA_VERSION, TrackingType, Laterality, ValidationError, createLocalId } from "./fitnessPlanner.engine.js";
+import {
+  SCHEMA_VERSION, TrackingType, Laterality, ValidationError, createLocalId,
+  PlannedSessionStatus, PlannedSessionOrigin, TemplateSkipReason,
+  todayLocal, addDays, weekStartOf, weekDates, isoWeekday, parseLocalDate, compareLocalDates
+} from "./fitnessPlanner.engine.js";
 
 const ROOT_ID = "fitness-planner";
 
@@ -80,6 +84,8 @@ export async function init() {
   const ctx = createContext(root);
   ctx.library = createLibraryState();
   ctx.routines = createRoutineState();
+  ctx.template = createTemplateState();
+  ctx.week = createWeekState(todayLocal(new Date()));
   current = ctx;
 
   bindEvents(ctx);
@@ -90,13 +96,15 @@ export async function init() {
     console.error("Fitness Planner: module markup is missing; reload the page.");
     return;
   }
-  if (!hasParts(ctx, LIBRARY_PARTS) || !hasParts(ctx, ROUTINE_PARTS) || !hasFormFields(ctx)) {
+  if (!hasParts(ctx, LIBRARY_PARTS) || !hasParts(ctx, ROUTINE_PARTS) || !hasParts(ctx, TEMPLATE_PARTS) ||
+      !hasParts(ctx, WEEK_PARTS) || !hasFormFields(ctx)) {
     console.error("Fitness Planner: module markup is out of date; reload the page.");
     renderError(ctx, OUTDATED_MARKUP_MESSAGE);
     return;
   }
 
   setUpExerciseForm(ctx);
+  setUpTemplateForm(ctx);
   renderLoading(ctx);
 
   try {
@@ -117,7 +125,7 @@ export async function init() {
     return;
   }
 
-  await Promise.all([loadExercises(ctx), loadRoutines(ctx)]);
+  await Promise.all([loadExercises(ctx), loadRoutines(ctx), loadTemplate(ctx), loadWeek(ctx)]);
 }
 
 /* ===============================
@@ -142,7 +150,19 @@ const actions = Object.freeze({
   "add-occurrence": ctx => addOccurrence(ctx),
   "move-occurrence-up": (ctx, target) => moveOccurrence(ctx, target.dataset.fpId, -1),
   "move-occurrence-down": (ctx, target) => moveOccurrence(ctx, target.dataset.fpId, 1),
-  "remove-occurrence": (ctx, target) => removeOccurrence(ctx, target.dataset.fpId)
+  "remove-occurrence": (ctx, target) => removeOccurrence(ctx, target.dataset.fpId),
+  "reload-template": ctx => loadTemplate(ctx),
+  "edit-template": ctx => openTemplateEditor(ctx),
+  "cancel-template": ctx => closeTemplateEditor(ctx),
+  "add-slot": ctx => addSlot(ctx),
+  "move-slot-up": (ctx, target) => moveTemplateSlot(ctx, target.dataset.fpId, -1),
+  "move-slot-down": (ctx, target) => moveTemplateSlot(ctx, target.dataset.fpId, 1),
+  "remove-slot": (ctx, target) => removeSlot(ctx, target.dataset.fpId),
+  "reload-week": ctx => loadWeek(ctx),
+  "week-prev": ctx => showWeek(ctx, addDays(ctx.week.weekStart, -7)),
+  "week-this": ctx => showWeek(ctx, weekStartOf(todayLocal(new Date()))),
+  "week-next": ctx => showWeek(ctx, addDays(ctx.week.weekStart, 7)),
+  "apply-template": ctx => applyTemplate(ctx)
 });
 
 function bindEvents(ctx) {
@@ -159,6 +179,7 @@ function bindEvents(ctx) {
     if (!ctx.alive()) { ctx.dispose(); return; }
     if (event.target.closest?.("[data-fp-form]")) saveForm(ctx);
     else if (event.target.closest?.("[data-fp-routine-form]")) saveRoutineForm(ctx);
+    else if (event.target.closest?.("[data-fp-template-form]")) saveTemplateForm(ctx);
   }, { signal: ctx.abort.signal });
 }
 
@@ -171,7 +192,7 @@ function part(ctx, name) {
   return ctx.root.querySelector(`[data-fp-${name}]`);
 }
 
-/** Every part() the shell, the exercise library, and the routines use; checked by init(). */
+/** Every part() the shell, the library, routines, template, and week plan use; checked by init(). */
 const SHELL_PARTS = Object.freeze(["status", "error", "error-message", "main"]);
 const LIBRARY_PARTS = Object.freeze([
   "add", "notice", "form", "form-title", "form-error", "confirm", "confirm-title", "confirm-error",
@@ -183,6 +204,17 @@ const ROUTINE_PARTS = Object.freeze([
   "occurrence-list", "occurrence-empty", "picker", "picker-select", "picker-empty", "routine-form-error",
   "routine-loading", "routine-error", "routine-error-message", "routine-content", "routine-list", "routine-empty",
   "routine-invalid", "routine-invalid-summary", "routine-invalid-list"
+]);
+const TEMPLATE_PARTS = Object.freeze([
+  "template-edit", "template-notice", "template-form", "template-form-title", "slot-days", "slot-picker",
+  "slot-weekday", "slot-routine", "slot-picker-empty", "template-form-error", "template-loading", "template-error",
+  "template-error-message", "template-invalid", "template-invalid-reason", "template-content", "template-empty",
+  "template-days"
+]);
+const WEEK_PARTS = Object.freeze([
+  "week-label", "apply", "apply-hint", "week-notice", "week-notice-text", "apply-skipped", "week-loading",
+  "week-error", "week-error-message", "week-content", "week-days", "week-invalid", "week-invalid-summary",
+  "week-invalid-list"
 ]);
 const OUTDATED_MARKUP_MESSAGE =
   "This page has an outdated copy of the Fitness Planner. Reload the page. If this keeps happening, clear the browser's cached files.";
@@ -887,6 +919,8 @@ function renderRoutines(ctx) {
   show(part(ctx, "routine-invalid"), count > 0);
 
   renderPicker(ctx);
+  // Template slots show routine names and archive state.
+  renderTemplate(ctx);
 }
 
 function routineItem(ctx, routine, busy, syncing) {
@@ -1293,4 +1327,758 @@ function followRoutineWrite(ctx, routine, write, reopen) {
     }
     loadRoutines(ctx);
   });
+}
+
+/* ===============================
+   WEEKLY TEMPLATE (Task 6A; design §8.1, §8.3, §5.3)
+   One stored template (`fitnessConfig/weeklyTemplate`) of slots
+   { slotId, weekday 1–7, routineId, order }. A new slot gets its slotId from
+   the engine's createLocalId(); slotIds never change afterwards. Slots can be
+   added, removed, and reordered within their weekday only (D4): a slot's
+   weekday and routine are never edited in place. Saving spreads the loaded
+   template and each loaded slot, so `createdAt` and unknown fields are kept.
+   An invalid stored template is shown with its reason and is never edited,
+   applied, or rewritten (D3). Only active routines are offered for new slots;
+   slots whose routine is archived, missing, or unreadable stay, labelled.
+================================ */
+
+const WEEKDAY_NAMES = Object.freeze(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
+const WEEKDAY_SHORT = Object.freeze(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+const MONTH_SHORT = Object.freeze(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]);
+
+const TEMPLATE_ERROR_MESSAGES = Object.freeze({
+  [ErrorCategory.NOT_FOUND]: "There is no saved weekly template.",
+  [ErrorCategory.INVALID_DOCUMENT]: "The stored weekly template could not be read.",
+  [ErrorCategory.INVALID_STATE]: "This change is not allowed for the weekly template."
+});
+
+function createTemplateState() {
+  return {
+    template: null,  // valid stored template, or null when none is stored
+    invalid: null,   // { id, invalid, reason } when the stored template fails validation (D3)
+    loaded: false,
+    loading: false,
+    loadSeq: 0,
+    loadError: null,
+    opening: false,  // reads for the editor are in flight
+    editor: null,    // { loaded, slots: [{ slotId, weekday, routineId, order, base }], error }
+    syncing: 0       // template writes not yet acknowledged; Apply waits for them
+  };
+}
+
+function isTemplateBusy(state) {
+  return state.loading || state.opening || state.editor !== null;
+}
+
+/* ---------- Pure helpers (exported for tests) ---------- */
+
+/** Editor slots for a stored template (null: a new, empty template). `base` keeps unknown fields. */
+export function draftFromTemplate(template) {
+  if (template === null) return [];
+  return template.slots.map(slot => ({
+    slotId: slot.slotId, weekday: slot.weekday, routineId: slot.routineId, order: slot.order, base: slot
+  }));
+}
+
+/**
+ * New slot for `routineId` on `weekday`: an engine-built slotId that no slot
+ * uses, and an `order` after every slot already on that weekday.
+ */
+export function newSlot(weekday, routineId, slots, randomId = randomLocalId) {
+  const taken = new Set(slots.map(slot => slot.slotId));
+  let slotId = createLocalId(randomId);
+  for (let attempt = 1; taken.has(slotId); attempt += 1) {
+    if (attempt >= 10) throw new Error("Could not generate a unique slotId.");
+    slotId = createLocalId(randomId);
+  }
+  const order = slots
+    .filter(slot => slot.weekday === weekday)
+    .reduce((max, slot) => Math.max(max, slot.order + 1), 0);
+  return { slotId, weekday, routineId, order, base: null };
+}
+
+/** Slots of one weekday in display order. */
+export function slotsOfDay(slots, weekday) {
+  return slots.filter(slot => slot.weekday === weekday).sort((a, b) => a.order - b.order);
+}
+
+/**
+ * Moves a slot by `delta` (±1) within its weekday: it swaps `order` values
+ * with its neighbour on that day. Every other slot, ID, and weekday is unchanged.
+ */
+export function moveSlot(slots, slotId, delta) {
+  const slot = slots.find(entry => entry.slotId === slotId);
+  if (!slot) return slots;
+  const day = slotsOfDay(slots, slot.weekday);
+  const other = day[day.indexOf(slot) + delta];
+  if (!other) return slots;
+  return slots.map(entry => {
+    if (entry.slotId === slot.slotId) return { ...entry, order: other.order };
+    if (entry.slotId === other.slotId) return { ...entry, order: slot.order };
+    return entry;
+  });
+}
+
+/**
+ * Editor slots → template for saveWeeklyTemplate(). A new template gets
+ * schemaVersion 1; an edit spreads the loaded template and each loaded slot.
+ */
+export function templateFromEditor(slots, loaded = null) {
+  const stored = slots.map(slot => ({
+    ...(slot.base ?? {}),
+    slotId: slot.slotId,
+    weekday: slot.weekday,
+    routineId: slot.routineId,
+    order: slot.order
+  }));
+  return loaded === null ? { schemaVersion: SCHEMA_VERSION, slots: stored } : { ...loaded, slots: stored };
+}
+
+/** Routine for a slot, or a label saying why it cannot be shown. */
+function resolveRoutine(routines, routineId) {
+  const routine = routines.routines.get(routineId);
+  if (routine) return { routine, name: routine.name, problem: null };
+  if (!routines.loaded) return { routine: null, name: `Routine ${routineId}`, problem: null };
+  const unreadable = routines.invalid.some(record => record.id === routineId);
+  return {
+    routine: null,
+    name: unreadable ? `Unreadable routine (${routineId})` : `Missing routine (${routineId})`,
+    problem: unreadable ? "Unreadable" : "Missing"
+  };
+}
+
+/* ---------- Loading and the read-only view ---------- */
+
+async function loadTemplate(ctx) {
+  const state = ctx.template;
+  const seq = ++state.loadSeq;
+  state.loading = true;
+  renderTemplate(ctx);
+
+  try {
+    const result = await ctx.service.getWeeklyTemplate();
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (seq !== state.loadSeq) return;
+    applyTemplateRead(state, result);
+    state.loadError = null;
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (seq !== state.loadSeq) return;
+    console.error("Fitness Planner: loading weekly template failed", error);
+    state.loadError = `The weekly template could not be loaded. ${errorMessage(error, TEMPLATE_ERROR_MESSAGES)}`;
+  }
+  state.loading = false;
+  renderTemplate(ctx);
+}
+
+/** Stores a getWeeklyTemplate() result: null (none), invalid (D3), or a valid template. */
+function applyTemplateRead(state, result) {
+  state.template = result === null || result.invalid === true ? null : result;
+  state.invalid = result?.invalid === true ? result : null;
+  state.loaded = true;
+}
+
+function renderTemplate(ctx) {
+  if (!ctx.alive() || !ctx.template) return;
+  const state = ctx.template;
+  const ready = state.loaded && !state.loading && state.loadError === null;
+
+  show(part(ctx, "template-loading"), state.loading);
+  part(ctx, "template-error-message").textContent = state.loadError ?? "";
+  show(part(ctx, "template-error"), !state.loading && state.loadError !== null);
+  part(ctx, "template-invalid-reason").textContent = state.invalid ? `Reason: ${state.invalid.reason}` : "";
+  show(part(ctx, "template-invalid"), ready && state.invalid !== null);
+
+  const edit = part(ctx, "template-edit");
+  edit.textContent = state.template === null ? "Create template" : "Edit template";
+  // D3: an invalid stored template cannot be edited.
+  show(edit, state.invalid === null);
+  edit.disabled = !state.loaded || isTemplateBusy(state) || state.invalid !== null;
+
+  show(part(ctx, "template-content"), ready && state.invalid === null);
+  show(part(ctx, "template-empty"), state.template === null);
+  const slots = state.template ? draftFromTemplate(state.template) : [];
+  part(ctx, "template-days").replaceChildren(...(state.template === null ? [] : WEEKDAY_NAMES.map((name, i) => {
+    const day = element("li", "fp-template-day");
+    day.dataset.fpWeekday = String(i + 1);
+    day.append(element("h5", "", name));
+    const daySlots = slotsOfDay(slots, i + 1);
+    if (daySlots.length === 0) {
+      day.append(element("p", "fp-day-empty text-muted", "No sessions"));
+    } else {
+      const list = element("ul", "fp-slot-list");
+      list.append(...daySlots.map(slot => slotSummary(ctx, slot)));
+      day.append(list);
+    }
+    return day;
+  })));
+
+  renderTemplateEditor(ctx);
+  renderApply(ctx);
+}
+
+function slotLabel(ctx, slot) {
+  const { routine, name, problem } = resolveRoutine(ctx.routines, slot.routineId);
+  const heading = element("div", "fp-exercise-heading");
+  heading.append(element("span", "fp-exercise-name", name));
+  if (routine?.isArchived) heading.append(element("span", "badge", "Archived routine"));
+  if (problem) heading.append(element("span", "badge fp-badge-warning", problem));
+  return { heading, routine, name, problem };
+}
+
+function slotSummary(ctx, slot) {
+  const item = element("li", "fp-slot");
+  item.dataset.fpSlotId = slot.slotId;
+  item.append(slotLabel(ctx, slot).heading);
+  return item;
+}
+
+function setTemplateNotice(ctx, kind, message) {
+  const notice = part(ctx, "template-notice");
+  notice.textContent = message;
+  notice.classList.toggle("fp-notice-error", kind === "error");
+  show(notice, message !== "");
+}
+
+/* ---------- Editor ---------- */
+
+function setUpTemplateForm(ctx) {
+  part(ctx, "slot-weekday").replaceChildren(...WEEKDAY_NAMES.map((name, i) => {
+    const option = element("option", "", name);
+    option.value = String(i + 1);
+    return option;
+  }));
+}
+
+/**
+ * Starts from a fresh getWeeklyTemplate() so the save carries `createdAt` and
+ * unknown fields, and reloads routines so the picker and labels are current.
+ */
+async function openTemplateEditor(ctx) {
+  const state = ctx.template;
+  if (!state.loaded || isTemplateBusy(state) || state.invalid !== null) return;
+
+  state.opening = true;
+  renderTemplate(ctx);
+  let loaded;
+  try {
+    [loaded] = await Promise.all([ctx.service.getWeeklyTemplate(), loadRoutines(ctx)]);
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    console.error("Fitness Planner: reading weekly template failed", error);
+    state.opening = false;
+    setTemplateNotice(ctx, "error", `The weekly template could not be opened. ${errorMessage(error, TEMPLATE_ERROR_MESSAGES)}`);
+    renderTemplate(ctx);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  state.opening = false;
+  applyTemplateRead(state, loaded);
+
+  if (state.invalid !== null) {
+    setTemplateNotice(ctx, "error", "The stored weekly template could not be read, so it cannot be edited.");
+    renderTemplate(ctx);
+    return;
+  }
+  const routines = ctx.routines;
+  if (!routines.loaded || routines.loadError !== null) {
+    setTemplateNotice(ctx, "error", "Routines could not be loaded, so the template cannot be edited. Retry in Routines.");
+    renderTemplate(ctx);
+    return;
+  }
+  showTemplateEditor(ctx, { loaded: state.template, slots: draftFromTemplate(state.template) });
+}
+
+function showTemplateEditor(ctx, { loaded, slots }, error = null) {
+  ctx.template.editor = { loaded, slots, error };
+  part(ctx, "template-form-title").textContent = loaded === null ? "Create weekly template" : "Edit weekly template";
+  show(part(ctx, "template-form"), true);
+  renderTemplate(ctx);
+  part(ctx, "slot-weekday").focus();
+}
+
+function closeTemplateEditor(ctx) {
+  ctx.template.editor = null;
+  part(ctx, "slot-days").replaceChildren();
+  show(part(ctx, "template-form-error"), false);
+  show(part(ctx, "template-form"), false);
+  renderTemplate(ctx);
+}
+
+function slotRow(ctx, slotId) {
+  return part(ctx, "slot-days").querySelector(`[data-fp-slot-id="${slotId}"]`);
+}
+
+function renderTemplateEditor(ctx) {
+  const editor = ctx.template.editor;
+  if (!editor) return;
+  const { slots, error } = editor;
+
+  part(ctx, "slot-days").replaceChildren(...WEEKDAY_NAMES.map((dayName, i) => {
+    const weekday = i + 1;
+    const day = element("li", "fp-template-day");
+    day.dataset.fpWeekday = String(weekday);
+    day.append(element("h5", "", dayName));
+    const daySlots = slotsOfDay(slots, weekday);
+    if (daySlots.length === 0) {
+      day.append(element("p", "fp-day-empty text-muted", "No sessions"));
+    } else {
+      const list = element("ol", "fp-slot-list");
+      list.append(...daySlots.map((slot, index) =>
+        slotEditor(ctx, slot, dayName, index, daySlots.length, error?.slotId === slot.slotId ? error.message : null)));
+      day.append(list);
+    }
+    return day;
+  }));
+
+  part(ctx, "template-form-error").textContent = error?.message ?? "";
+  show(part(ctx, "template-form-error"), error !== null);
+  renderSlotPicker(ctx);
+}
+
+function slotEditor(ctx, slot, dayName, index, count, message) {
+  const { heading, routine, name, problem } = slotLabel(ctx, slot);
+  const row = element("li", "fp-slot");
+  row.dataset.fpSlotId = slot.slotId;
+  if (message) row.classList.add("fp-slot-invalid");
+  const body = element("div", "fp-exercise-body");
+  body.append(heading);
+  row.append(body);
+
+  const label = `${name} on ${dayName} (position ${index + 1})`;
+  const buttons = element("div", "fp-exercise-actions");
+  buttons.append(
+    occurrenceButton("move-slot-up", "Up", `Move ${label} up`, slot.slotId, index === 0),
+    occurrenceButton("move-slot-down", "Down", `Move ${label} down`, slot.slotId, index === count - 1),
+    occurrenceButton("remove-slot", "Remove", `Remove ${label}`, slot.slotId, false)
+  );
+  row.append(buttons);
+
+  if (routine?.isArchived) {
+    row.append(element("p", "fp-slot-note text-muted",
+      "This routine is archived. The slot is kept, but applying the template skips it."));
+  }
+  if (problem) {
+    row.append(element("p", "fp-slot-note fp-badge-warning",
+      "This routine is not available. The slot is kept, but applying the template skips it."));
+  }
+  if (message) row.append(element("p", "fp-slot-note fp-field-error", message));
+  return row;
+}
+
+/** Active routines only. Keeps the current selection when it is still offered. */
+function renderSlotPicker(ctx) {
+  const select = part(ctx, "slot-routine");
+  const previous = select.value;
+  const active = [...ctx.routines.routines.values()]
+    .filter(routine => !routine.isArchived)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  select.replaceChildren(...active.map(routine => {
+    const option = element("option", "", routine.name);
+    option.value = routine.id;
+    return option;
+  }));
+  if (active.some(routine => routine.id === previous)) select.value = previous;
+  show(part(ctx, "slot-picker"), active.length > 0);
+  show(part(ctx, "slot-picker-empty"), active.length === 0);
+}
+
+function addSlot(ctx) {
+  const editor = ctx.template.editor;
+  if (!editor) return;
+  const weekday = Number(part(ctx, "slot-weekday").value);
+  const routine = ctx.routines.routines.get(part(ctx, "slot-routine").value);
+  if (!routine || routine.isArchived || !Number.isInteger(weekday) || weekday < 1 || weekday > 7) return;
+  const slot = newSlot(weekday, routine.id, editor.slots);
+  editor.slots = [...editor.slots, slot];
+  renderTemplateEditor(ctx);
+  slotRow(ctx, slot.slotId)?.querySelector("[data-fp-action=\"remove-slot\"]")?.focus();
+}
+
+function moveTemplateSlot(ctx, slotId, delta) {
+  const editor = ctx.template.editor;
+  if (!editor) return;
+  editor.slots = moveSlot(editor.slots, slotId, delta);
+  renderTemplateEditor(ctx);
+  const row = slotRow(ctx, slotId);
+  const same = row?.querySelector(`[data-fp-action="${delta < 0 ? "move-slot-up" : "move-slot-down"}"]`);
+  const other = row?.querySelector(`[data-fp-action="${delta < 0 ? "move-slot-down" : "move-slot-up"}"]`);
+  (same && !same.disabled ? same : other)?.focus();
+}
+
+function removeSlot(ctx, slotId) {
+  const editor = ctx.template.editor;
+  if (!editor) return;
+  editor.slots = editor.slots.filter(slot => slot.slotId !== slotId);
+  if (editor.error?.slotId === slotId) editor.error = null;
+  renderTemplateEditor(ctx);
+  part(ctx, "slot-weekday").focus();
+}
+
+/* ---------- Saving ---------- */
+
+/** Places a save error on the slot it names (`slots[i]…`), else on the form. */
+function templateSaveError(ctx, error, template) {
+  if (!(error instanceof ValidationError)) {
+    return { slotId: null, message: `The template was not saved. ${errorMessage(error, TEMPLATE_ERROR_MESSAGES)}` };
+  }
+  const match = /^slots\[(\d+)\]/.exec(String(error.field));
+  const slot = match ? template.slots[Number(match[1])] : undefined;
+  if (slot && typeof slot === "object") {
+    const { name } = resolveRoutine(ctx.routines, slot.routineId);
+    return { slotId: slot.slotId, message: `${WEEKDAY_NAMES[slot.weekday - 1] ?? "Slot"} · ${name}: ${error.message}` };
+  }
+  return { slotId: null, message: `The template was not saved. ${error.message}` };
+}
+
+function saveTemplateForm(ctx) {
+  const state = ctx.template;
+  const editor = state.editor;
+  if (!editor) return;
+
+  const template = templateFromEditor(editor.slots, editor.loaded);
+  let result;
+  try {
+    result = ctx.service.saveWeeklyTemplate(template);
+  } catch (error) {
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: saving weekly template failed", error);
+    editor.error = templateSaveError(ctx, error, template);
+    renderTemplateEditor(ctx);
+    return;
+  }
+
+  state.template = { ...template, id: result.id };
+  state.invalid = null;
+  const reopen = { loaded: editor.loaded, slots: editor.slots };
+  // Closing the editor makes a second submit a no-op.
+  closeTemplateEditor(ctx);
+  setTemplateNotice(ctx, "info", "Weekly template saved on this device, syncing…");
+  followTemplateWrite(ctx, result.write, reopen);
+}
+
+/**
+ * §9.2: the UI is already updated; `write` settles on server acknowledgement.
+ * Apply stays disabled meanwhile (it reads the template from the server). A
+ * rejection reopens the editor with the user's slots and reloads.
+ */
+function followTemplateWrite(ctx, write, reopen) {
+  const state = ctx.template;
+  state.syncing += 1;
+  renderTemplate(ctx);
+
+  write.then(() => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    state.syncing -= 1;
+    setTemplateNotice(ctx, "info", "Weekly template saved.");
+    renderTemplate(ctx);
+  }, error => {
+    console.error("Fitness Planner: weekly template write failed", error);
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    state.syncing -= 1;
+    const message = `The weekly template was not saved. ${errorMessage(error, TEMPLATE_ERROR_MESSAGES)}`;
+    setTemplateNotice(ctx, "error", message);
+    if (state.editor === null && !state.opening) showTemplateEditor(ctx, reopen, { slotId: null, message });
+    loadTemplate(ctx);
+  });
+}
+
+/* ===============================
+   WEEK PLAN (Task 6A; design §8.2, §8.3, §7.1, §13.1)
+   A week is seven local dates from Monday (engine date helpers). Sessions come
+   from listPlannedSessions(weekStart, weekStart + 6) and are sorted per day by
+   routine name, then ID. "Moved" and "Missed" are derived for display only and
+   never stored; the past never changes a status. Sessions have no actions in
+   Task 6A: STARTED, COMPLETED, and ABANDONED are read-only, and there is no
+   Start control (Task 7). Move, skip, cancel, manual sessions, and refresh
+   are Task 6B.
+================================ */
+
+const STATUS_LABELS = Object.freeze({
+  [PlannedSessionStatus.PLANNED]: "Planned",
+  [PlannedSessionStatus.STARTED]: "Started",
+  [PlannedSessionStatus.COMPLETED]: "Completed",
+  [PlannedSessionStatus.ABANDONED]: "Abandoned",
+  [PlannedSessionStatus.SKIPPED]: "Skipped",
+  [PlannedSessionStatus.CANCELLED]: "Cancelled"
+});
+const MUTED_STATUSES = new Set([PlannedSessionStatus.SKIPPED, PlannedSessionStatus.CANCELLED]);
+
+const SKIP_REASON_TEXT = Object.freeze({
+  [TemplateSkipReason.ROUTINE_NOT_FOUND]: "the routine no longer exists",
+  [TemplateSkipReason.ROUTINE_ARCHIVED]: "the routine is archived",
+  [TemplateSkipReason.ROUTINE_INVALID]: "the routine cannot be used"
+});
+
+const APPLY_OFFLINE_MESSAGE =
+  "Applying the template needs an internet connection, and the server could not be reached. Nothing was created. Try again when you are online.";
+
+function createWeekState(today) {
+  return {
+    weekStart: weekStartOf(today),
+    sessions: [],    // valid planned sessions of the loaded week
+    invalid: [],     // { id, invalid, reason } from listPlannedSessions()
+    loaded: false,
+    loading: false,
+    loadSeq: 0,
+    loadError: null,
+    applying: false,
+    notice: null     // { kind, text, details: [string] } from the last apply
+  };
+}
+
+/* ---------- Pure helpers (exported for tests) ---------- */
+
+/** "Wed 14 Oct" */
+export function formatDayLabel(localDate) {
+  const { month, day } = parseLocalDate(localDate);
+  return `${WEEKDAY_SHORT[isoWeekday(localDate) - 1]} ${day} ${MONTH_SHORT[month - 1]}`;
+}
+
+/** "12 Oct – 18 Oct 2026", or "28 Dec 2026 – 3 Jan 2027" across a year. */
+export function formatWeekRange(weekStart) {
+  const dates = weekDates(weekStart);
+  const first = parseLocalDate(dates[0]);
+  const last = parseLocalDate(dates[6]);
+  const label = ({ day, month }) => `${day} ${MONTH_SHORT[month - 1]}`;
+  return first.year === last.year
+    ? `${label(first)} – ${label(last)} ${last.year}`
+    : `${label(first)} ${first.year} – ${label(last)} ${last.year}`;
+}
+
+/** Derived display state (§8.1): never stored. */
+export function sessionFlags(session, today) {
+  return {
+    moved: session.localDate !== session.originalLocalDate,
+    missed: session.status === PlannedSessionStatus.PLANNED && compareLocalDates(session.localDate, today) < 0
+  };
+}
+
+/** By routine name, then ID. */
+export function compareSessions(a, b) {
+  return a.routineName.localeCompare(b.routineName) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/** The seven days of the week, each with its sessions in display order. */
+export function groupSessionsByDay(weekStart, sessions) {
+  return weekDates(weekStart).map(date => ({
+    date,
+    sessions: sessions.filter(session => session.localDate === date).sort(compareSessions)
+  }));
+}
+
+/* ---------- Loading and navigation ---------- */
+
+async function loadWeek(ctx) {
+  const week = ctx.week;
+  const seq = ++week.loadSeq;
+  const weekStart = week.weekStart;
+  week.loading = true;
+  renderWeek(ctx);
+
+  try {
+    const { docs, invalid } = await ctx.service.listPlannedSessions(weekStart, addDays(weekStart, 6));
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (seq !== week.loadSeq) return;
+    week.sessions = docs;
+    week.invalid = invalid;
+    week.loaded = true;
+    week.loadError = null;
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (seq !== week.loadSeq) return;
+    console.error("Fitness Planner: loading week failed", error);
+    week.loadError = `The week could not be loaded. ${errorMessage(error)}`;
+  }
+  week.loading = false;
+  renderWeek(ctx);
+}
+
+function showWeek(ctx, weekStart) {
+  const week = ctx.week;
+  week.weekStart = weekStart;
+  week.sessions = [];
+  week.invalid = [];
+  week.loaded = false;
+  week.loadError = null;
+  loadWeek(ctx);
+}
+
+/* ---------- Rendering ---------- */
+
+function renderWeek(ctx) {
+  if (!ctx.alive()) return;
+  const week = ctx.week;
+  const today = todayLocal(new Date());
+  const ready = week.loaded && !week.loading && week.loadError === null;
+
+  const thisWeek = week.weekStart === weekStartOf(today);
+  part(ctx, "week-label").textContent = `${formatWeekRange(week.weekStart)}${thisWeek ? " (this week)" : ""}`;
+  show(part(ctx, "week-loading"), week.loading);
+  part(ctx, "week-error-message").textContent = week.loadError ?? "";
+  show(part(ctx, "week-error"), !week.loading && week.loadError !== null);
+  show(part(ctx, "week-content"), ready);
+
+  part(ctx, "week-days").replaceChildren(...(ready ? groupSessionsByDay(week.weekStart, week.sessions) : [])
+    .map(day => dayItem(day, today)));
+
+  const count = week.invalid.length;
+  part(ctx, "week-invalid-summary").textContent = count === 1
+    ? "1 planned session record could not be read. It is not shown and has not been changed."
+    : `${count} planned session records could not be read. They are not shown and have not been changed.`;
+  part(ctx, "week-invalid-list").replaceChildren(...week.invalid.map(record =>
+    element("li", "", `${record.id ?? "(unknown ID)"}: ${record.reason}`)));
+  show(part(ctx, "week-invalid"), count > 0);
+
+  const notice = part(ctx, "week-notice");
+  part(ctx, "week-notice-text").textContent = week.notice?.text ?? "";
+  part(ctx, "apply-skipped").replaceChildren(...(week.notice?.details ?? []).map(text => element("li", "", text)));
+  notice.classList.toggle("fp-notice-error", week.notice?.kind === "error");
+  show(notice, week.notice !== null);
+
+  renderApply(ctx);
+}
+
+function dayItem(day, today) {
+  const item = element("li", "fp-day");
+  item.dataset.fpDate = day.date;
+  const heading = element("h4", "fp-day-heading", formatDayLabel(day.date));
+  if (day.date === today) {
+    item.classList.add("fp-day-today");
+    heading.append(element("span", "badge", "Today"));
+  }
+  item.append(heading);
+  if (day.sessions.length === 0) {
+    item.append(element("p", "fp-day-empty text-muted", "Nothing planned"));
+  } else {
+    const list = element("ul", "fp-session-list");
+    list.append(...day.sessions.map(session => sessionItem(session, today)));
+    item.append(list);
+  }
+  return item;
+}
+
+function badge(className, text, kind) {
+  const node = element("span", `badge ${className}`.trim(), text);
+  node.dataset.fpBadge = kind;
+  return node;
+}
+
+function sessionItem(session, today) {
+  const { moved, missed } = sessionFlags(session, today);
+  const item = element("li", "fp-session");
+  item.dataset.fpPlannedId = session.id;
+  item.dataset.fpStatus = session.status;
+  if (MUTED_STATUSES.has(session.status)) item.classList.add("fp-session-muted");
+
+  const heading = element("div", "fp-exercise-heading");
+  heading.append(
+    element("span", "fp-session-name", session.routineName),
+    badge(`fp-status fp-status-${session.status.toLowerCase()}`, STATUS_LABELS[session.status] ?? session.status, "status")
+  );
+  if (missed) heading.append(badge("fp-badge-warning", "Missed", "missed"));
+  if (session.origin === PlannedSessionOrigin.MANUAL) heading.append(badge("", "Manual", "manual"));
+  item.append(heading);
+
+  const count = Object.keys(session.items).length;
+  const meta = element("span", "fp-session-meta text-muted",
+    count === 0 ? "No exercises" : count === 1 ? "1 exercise" : `${count} exercises`);
+  item.append(meta);
+  if (moved) {
+    const note = element("span", "fp-session-meta text-muted", `Moved from ${formatDayLabel(session.originalLocalDate)}`);
+    note.dataset.fpMoved = "";
+    item.append(note);
+  }
+  return item;
+}
+
+/* ---------- Apply the template to the selected week (§8.2) ---------- */
+
+/** Why Apply is unavailable right now, or null when it can run. */
+function applyBlocker(ctx) {
+  const state = ctx.template;
+  if (ctx.week.applying) return "Applying the template…";
+  if (state.loadError !== null && !state.loading) return "The weekly template could not be loaded.";
+  if (!state.loaded || state.loading) return "Loading the weekly template…";
+  if (state.invalid !== null) return "The stored weekly template cannot be read, so it cannot be applied.";
+  if (state.template === null) return "Create a weekly template first.";
+  if (state.syncing > 0) return "The template is still saving. You can apply it once it has synced.";
+  return null;
+}
+
+function renderApply(ctx) {
+  if (!ctx.alive() || !ctx.week || !ctx.template) return;
+  const blocker = applyBlocker(ctx);
+  const button = part(ctx, "apply");
+  button.disabled = blocker !== null;
+  button.textContent = ctx.week.applying ? "Applying…" : "Apply template to this week";
+  part(ctx, "apply-hint").textContent = blocker ??
+    "Needs an internet connection. Sessions already planned for this week are kept; only missing ones are created.";
+}
+
+/** Result of applyWeeklyTemplate() → notice text and one line per skipped slot. */
+export function describeApplyResult(result, { slots = [], routineName = id => id } = {}) {
+  const created = result.created.length;
+  const existing = result.skippedExisting.length;
+  const unavailable = result.skippedUnavailable.length;
+  const parts = [
+    created === 0 ? "no new sessions created" : created === 1 ? "1 session created" : `${created} sessions created`
+  ];
+  if (existing > 0) parts.push(existing === 1 ? "1 already planned and kept" : `${existing} already planned and kept`);
+  if (unavailable > 0) parts.push(unavailable === 1 ? "1 could not be created" : `${unavailable} could not be created`);
+
+  const details = result.skippedUnavailable.map(entry => {
+    const slot = slots.find(candidate => candidate.slotId === entry.slotId);
+    const where = slot
+      ? `${WEEKDAY_NAMES[slot.weekday - 1]} · ${routineName(slot.routineId)}`
+      : `Template slot ${entry.slotId}`;
+    let reason = SKIP_REASON_TEXT[entry.reason] ?? "it could not be created";
+    if (entry.reason === TemplateSkipReason.ROUTINE_INVALID && entry.message) {
+      reason += `: ${String(entry.message).replace(/^[^:]*: /, "")}`;
+    }
+    return `${where}: ${reason}`;
+  });
+  return { text: `Week of ${formatWeekRange(result.weekStart)}: ${parts.join(", ")}.`, details };
+}
+
+/**
+ * Online only (§8.2): the service reads from the server and resolves after the
+ * server acknowledges the batch. Never retried automatically. A result that
+ * arrives after navigation is dropped by the alive() guard.
+ */
+async function applyTemplate(ctx) {
+  if (applyBlocker(ctx) !== null) return;
+  const week = ctx.week;
+  const weekStart = week.weekStart;
+  week.applying = true;
+  week.notice = null;
+  renderWeek(ctx);
+
+  let result;
+  try {
+    result = await ctx.service.applyWeeklyTemplate(weekStart);
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    console.error("Fitness Planner: applying weekly template failed", error);
+    week.applying = false;
+    const category = classifyError(error);
+    const reason = category === ErrorCategory.UNAVAILABLE
+      ? APPLY_OFFLINE_MESSAGE
+      : `The template was not applied. ${errorMessage(error, TEMPLATE_ERROR_MESSAGES)}`;
+    week.notice = { kind: "error", text: `Week of ${formatWeekRange(weekStart)}: ${reason}`, details: [] };
+    renderWeek(ctx);
+    if (category === ErrorCategory.NOT_FOUND || category === ErrorCategory.INVALID_DOCUMENT) loadTemplate(ctx);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  week.applying = false;
+  const stored = ctx.template.template;
+  week.notice = {
+    kind: "info",
+    ...describeApplyResult(result, {
+      slots: stored ? stored.slots : [],
+      routineName: id => resolveRoutine(ctx.routines, id).name
+    })
+  };
+  renderWeek(ctx);
+  loadWeek(ctx);
 }

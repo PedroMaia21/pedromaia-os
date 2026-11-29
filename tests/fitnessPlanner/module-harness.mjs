@@ -1,4 +1,4 @@
-// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, and 5).
+// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, and 6A).
 //
 // - node:module hooks replace the browser-only imports: the Firebase CDN
 //   modules, the shared public/js/firebase.js, and (for the controller only)
@@ -10,7 +10,9 @@
 // Import this module before importing the controller.
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
-import { validateExercise, validateRoutine } from "../../public/modules/fitnessPlanner/fitnessPlanner.engine.js";
+import {
+  validateExercise, validateRoutine, validateWeeklyTemplate, planTemplateApplication, compareLocalDates
+} from "../../public/modules/fitnessPlanner/fitnessPlanner.engine.js";
 
 export const MODULE_DIR = new URL("../../public/modules/fitnessPlanner/", import.meta.url);
 const CONTROLLER_URL = new URL("fitnessPlanner.js", MODULE_DIR).href;
@@ -333,11 +335,18 @@ function deferred() {
  * pending until the test settles it, unless `autoAck` is set. A rejected write
  * reverts the stored document, as Firestore does. Exercise calls are recorded
  * in `calls`; routine calls in `routineCalls`, and routine writes in `routineWrites`.
+ * Weekly-template calls go to `templateCalls`/`templateWrites`; planned-session
+ * calls (list, apply) to `plannedCalls`. `template` is the stored template (null:
+ * none); `invalidTemplate` is a `{ id, invalid, reason }` record returned instead.
  */
-export function createFakeService(initial = [], { invalid = [], autoAck = true, routines = [], invalidRoutines = [] } = {}) {
+export function createFakeService(initial = [], {
+  invalid = [], autoAck = true, routines = [], invalidRoutines = [],
+  template = null, invalidTemplate = null, planned = [], invalidPlanned = []
+} = {}) {
   const clone = value => structuredClone(value);
   const store = new Map(initial.map(exercise => [exercise.id, clone(exercise)]));
   const routineStore = new Map(routines.map(routine => [routine.id, clone(routine)]));
+  const plannedStore = new Map(planned.map(session => [session.id, clone(session)]));
   let nextId = 1;
   let nextRoutineId = 1;
   const service = {
@@ -429,9 +438,132 @@ export function createFakeService(initial = [], { invalid = [], autoAck = true, 
       service.routineWrites.push(entry);
       if (service.autoAck) entry.resolve();
       return { id, write: write.promise };
+    },
+
+    /* ---------- Weekly template and planned sessions (Task 6A) ---------- */
+
+    templateCalls: [],
+    templateStore: template === null ? null : clone(template),
+    invalidTemplate,
+    templateWrites: [],
+    plannedCalls: [],
+    plannedStore,
+    invalidPlanned,
+    planHold: { template: false, list: false, apply: false },
+    planHeld: { template: [], list: [], apply: [] },
+    planFail: { template: null, list: null, apply: null },
+
+    async getWeeklyTemplate() {
+      service.templateCalls.push({ op: "get" });
+      if (service.planHold.template) { const d = deferred(); service.planHeld.template.push(d); await d.promise; }
+      if (service.planFail.template) throw service.planFail.template;
+      if (service.invalidTemplate) return clone(service.invalidTemplate);
+      return service.templateStore === null ? null : clone(service.templateStore);
+    },
+
+    saveWeeklyTemplate(weeklyTemplate) {
+      service.templateCalls.push({ op: "save", template: clone(weeklyTemplate) });
+      validateWeeklyTemplate(weeklyTemplate);
+      const previous = service.templateStore;
+      const { id: _ignored, ...fields } = weeklyTemplate;
+      service.templateStore = { id: "weeklyTemplate", ...clone(fields) };
+      const write = deferred();
+      const entry = {
+        id: "weeklyTemplate",
+        resolve: () => write.resolve(),
+        reject: error => {
+          service.templateStore = previous;
+          write.reject(error);
+        }
+      };
+      service.templateWrites.push(entry);
+      if (service.autoAck) entry.resolve();
+      return { id: "weeklyTemplate", write: write.promise };
+    },
+
+    async listPlannedSessions(startLocalDate, endLocalDate) {
+      service.plannedCalls.push({ op: "list", startLocalDate, endLocalDate });
+      if (service.planHold.list) { const d = deferred(); service.planHeld.list.push(d); await d.promise; }
+      if (service.planFail.list) throw service.planFail.list;
+      const inRange = session => compareLocalDates(session.localDate, startLocalDate) >= 0 &&
+        compareLocalDates(session.localDate, endLocalDate) <= 0;
+      return { docs: [...plannedStore.values()].filter(inRange).map(clone), invalid: service.invalidPlanned.map(clone) };
+    },
+
+    /**
+     * Mirrors the service's applyWeeklyTemplate (§8.2) with the real engine
+     * planner: every existing ID is skipped; missing sessions are created.
+     * Resolves after "server acknowledgement" (here: when not held).
+     */
+    async applyWeeklyTemplate(weekStart) {
+      service.plannedCalls.push({ op: "apply", weekStart });
+      if (service.planHold.apply) { const d = deferred(); service.planHeld.apply.push(d); await d.promise; }
+      if (service.planFail.apply) throw service.planFail.apply;
+      const { FitnessServiceError, ServiceErrorCode } = await import(SERVICE_URL);
+      if (service.invalidTemplate) {
+        throw new FitnessServiceError(ServiceErrorCode.INVALID_DOCUMENT, "Weekly template could not be read.");
+      }
+      if (service.templateStore === null) throw new FitnessServiceError(ServiceErrorCode.NOT_FOUND, "Weekly template not found.");
+      const plan = planTemplateApplication({
+        template: service.templateStore,
+        weekStart,
+        routinesById: Object.fromEntries(routineStore),
+        exercisesById: Object.fromEntries(store),
+        existingPlannedSessionIds: [...plannedStore.keys(), ...service.invalidPlanned.map(record => record.id)]
+      });
+      for (const { id, plannedSession } of plan.toCreate) plannedStore.set(id, { id, ...clone(plannedSession) });
+      return {
+        weekStart: plan.weekStart,
+        created: plan.toCreate.map(entry => entry.id),
+        skippedExisting: plan.skippedExisting,
+        skippedUnavailable: plan.skippedUnavailable
+      };
     }
   };
   return service;
+}
+
+/** Stored weekly template (§8.1): Monday upper body, Thursday upper body. */
+export function weeklyTemplate(overrides = {}) {
+  return {
+    id: "weeklyTemplate",
+    schemaVersion: 1,
+    slots: [
+      { slotId: "slotaaaaaaa1", weekday: 1, routineId: "rt-upper", order: 0 },
+      { slotId: "slotbbbbbbb2", weekday: 4, routineId: "rt-upper", order: 0 }
+    ],
+    createdAt: new Date(Date.UTC(2026, 9, 4, 12, 0, 0)),
+    updatedAt: new Date(Date.UTC(2026, 9, 5, 12, 0, 0)),
+    ...overrides
+  };
+}
+
+/** Stored PLANNED TEMPLATE session (§6.6) on Monday 2026-10-12, with one snapshot item. */
+export function plannedSession(overrides = {}) {
+  const weekStart = overrides.weekStart ?? "2026-10-12";
+  const templateSlotId = overrides.templateSlotId ?? "slotaaaaaaa1";
+  const localDate = overrides.localDate ?? weekStart;
+  return {
+    id: `${weekStart}_${templateSlotId}`,
+    schemaVersion: 1,
+    origin: "TEMPLATE",
+    templateSlotId,
+    weekStart,
+    localDate,
+    originalLocalDate: localDate,
+    routineId: "rt-upper",
+    routineName: "Upper body A",
+    items: {
+      occaaaaaaaa1: {
+        occurrenceId: "occaaaaaaaa1", order: 0, exerciseId: "ex-bench", exerciseName: "Bench press",
+        trackingType: "WEIGHT_AND_REPS", laterality: "BILATERAL", source: "PRESCRIBED",
+        targetSets: 3, repMin: 8, repMax: 12, targetWeight: 60, restSeconds: 90, notes: ""
+      }
+    },
+    status: "PLANNED",
+    workoutSessionId: null,
+    ...overrides
+  };
 }
 
 /** Stored routine (§6.4) with two items; occurrence IDs match the engine format. */
