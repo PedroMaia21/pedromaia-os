@@ -50,11 +50,12 @@
       <div class="fp-live hidden" data-fp-live aria-labelledby="fp-live-title">
         <div class="fp-live-header">
           <h4 id="fp-live-title" data-fp-live-title tabindex="-1">Workout</h4>
-          <button type="button" class="btn-secondary" data-fp-action="close-workout">Back to plan</button>
+          <button type="button" class="btn-secondary" data-fp-action="close-workout" data-fp-live-close>Back to plan</button>
         </div>
         <p class="fp-session-meta text-muted" data-fp-live-meta></p>
         <p class="text-muted fp-live-hint">Leaving this view does not end or change the workout.</p>
         <p class="fp-live-warning hidden" data-fp-live-warning role="alert"></p>
+        <p class="fp-live-outcome hidden" data-fp-live-outcome role="alert"></p>
         <p class="text-muted hidden" data-fp-live-loading>Loading workout…</p>
         <div class="fp-library-error hidden" data-fp-live-problem role="alert">
           <p data-fp-live-problem-text></p>
@@ -80,6 +81,24 @@
               <button type="button" class="btn-secondary" data-fp-action="close-add-exercise" data-fp-add-cancel>Back</button>
             </div>
           </form>
+        </div>
+
+        <div class="fp-live-finish hidden" data-fp-live-finish>
+          <button type="button" class="btn-primary" data-fp-action="open-complete" data-fp-complete-open>Finish workout</button>
+          <button type="button" class="btn-secondary" data-fp-action="open-abandon" data-fp-abandon-open>Abandon workout</button>
+        </div>
+
+        <div class="fp-confirm card hidden" data-fp-finish-panel role="alertdialog" aria-labelledby="fp-finish-title" aria-describedby="fp-finish-text">
+          <h4 id="fp-finish-title" data-fp-finish-title tabindex="-1"></h4>
+          <p id="fp-finish-text" data-fp-finish-text></p>
+          <ul class="fp-finish-summary" data-fp-finish-summary aria-label="Summary"></ul>
+          <p class="fp-finish-overall" data-fp-finish-overall></p>
+          <ul class="fp-finish-warnings" data-fp-finish-warnings aria-label="Before you confirm"></ul>
+          <p class="fp-form-error hidden" data-fp-finish-error role="alert"></p>
+          <div class="fp-actions">
+            <button type="button" class="btn-primary" data-fp-action="confirm-finish" data-fp-finish-confirm></button>
+            <button type="button" class="btn-secondary" data-fp-action="close-finish" data-fp-finish-cancel></button>
+          </div>
         </div>
         <div class="fp-invalid hidden" data-fp-live-invalid role="alert">
           <p data-fp-live-invalid-summary></p>

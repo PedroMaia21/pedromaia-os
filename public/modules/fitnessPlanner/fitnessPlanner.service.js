@@ -44,6 +44,16 @@ export const ServiceErrorCode = Object.freeze({
   INVALID_STATE: "INVALID_STATE"
 });
 
+/**
+ * Why a completion or abandonment left the linked planned session unchanged
+ * (accepted decision R1). Returned in `plannedSessionIssue.reason`.
+ */
+export const PlannedSessionIssue = Object.freeze({
+  MISSING: "MISSING",
+  INVALID: "INVALID",
+  NOT_STARTED: "NOT_STARTED"
+});
+
 export class FitnessServiceError extends Error {
   constructor(code, message, details = null) {
     super(message);
@@ -239,14 +249,29 @@ export function createFitnessService({ db, uid } = {}) {
     }
   }
 
-  /** Adds the planned-session side of a completion or abandonment to `batch` (§7.1). */
+  /**
+   * Adds the planned-session side of a completion or abandonment to `batch`
+   * (§7.1) and reports it as `{ plannedSessionUpdated, plannedSessionIssue }`
+   * (both null for an UNPLANNED workout).
+   * R1 (accepted): when the linked planned session is missing, invalid, or no
+   * longer STARTED (a cross-device race, D2), the workout is finished on its
+   * own: nothing is written to the planned session, it is not repaired, and
+   * `plannedSessionIssue` says why. This covers only those three states; a
+   * failed read (e.g. `unavailable`) still rejects.
+   */
   async function addPlannedFinish(batch, session, to, now) {
-    if (session.origin !== WorkoutOrigin.PLANNED) return;
-    const planned = requireValid(DocumentKind.PLANNED_SESSION,
-      await readDoc(DocumentKind.PLANNED_SESSION, plannedRef(session.plannedSessionId)), "Planned session");
+    if (session.origin !== WorkoutOrigin.PLANNED) return { plannedSessionUpdated: null, plannedSessionIssue: null };
+    const planned = await readDoc(DocumentKind.PLANNED_SESSION, plannedRef(session.plannedSessionId));
+    const leftUnchanged = issue => ({ plannedSessionUpdated: false, plannedSessionIssue: { plannedSessionId: session.plannedSessionId, ...issue } });
+    if (planned === null) return leftUnchanged({ reason: PlannedSessionIssue.MISSING });
+    if (planned.invalid === true) return leftUnchanged({ reason: PlannedSessionIssue.INVALID, detail: planned.reason });
+    if (planned.status !== PlannedSessionStatus.STARTED) {
+      return leftUnchanged({ reason: PlannedSessionIssue.NOT_STARTED, status: planned.status });
+    }
     const next = transition(LifecycleKind.PLANNED_SESSION, planned, to, now);
     validatePlannedSession(next);
     batch.update(plannedRef(planned.id), { status: next.status, updatedAt: serverTimestamp() });
+    return { plannedSessionUpdated: true, plannedSessionIssue: null };
   }
 
   /* ---------- Singletons: profile, weekly template ---------- */
@@ -561,8 +586,11 @@ export function createFitnessService({ db, uid } = {}) {
   /**
    * Completes an ACTIVE workout in one batch (§9.3): status, completedAt,
    * performanceSummary, completedExerciseIds (all from the engine, over the
-   * locally visible sets), plus planned session → COMPLETED when PLANNED.
+   * locally visible sets, which include this device's unacknowledged set
+   * writes; the batch is queued after them), plus planned session → COMPLETED
+   * when PLANNED (or left unchanged under R1, see addPlannedFinish).
    * Refuses if any set document cannot be read, so the summary is never partial.
+   * Resolves to `{ workoutSessionId, session, plannedSessionUpdated, plannedSessionIssue, write }`.
    */
   async function completeWorkout(workoutSessionId, now) {
     requireNow(now);
@@ -582,11 +610,15 @@ export function createFitnessService({ db, uid } = {}) {
       completedExerciseIds: completed.completedExerciseIds,
       updatedAt: serverTimestamp()
     });
-    await addPlannedFinish(batch, session, PlannedSessionStatus.COMPLETED, now);
-    return commit(batch, { workoutSessionId: session.id, session: completed });
+    const planned = await addPlannedFinish(batch, session, PlannedSessionStatus.COMPLETED, now);
+    return commit(batch, { workoutSessionId: session.id, session: completed, ...planned });
   }
 
-  /** Abandons an ACTIVE workout in one batch, plus planned session → ABANDONED when PLANNED. Sets are kept. */
+  /**
+   * Abandons an ACTIVE workout in one batch, plus planned session → ABANDONED
+   * when PLANNED (or left unchanged under R1). Sets are kept; nothing is deleted.
+   * Resolves to `{ workoutSessionId, session, plannedSessionUpdated, plannedSessionIssue, write }`.
+   */
   async function abandonWorkout(workoutSessionId, now) {
     requireNow(now);
     const session = await readWorkout(workoutSessionId);
@@ -599,8 +631,8 @@ export function createFitnessService({ db, uid } = {}) {
       abandonedAt: Timestamp.fromDate(abandoned.abandonedAt),
       updatedAt: serverTimestamp()
     });
-    await addPlannedFinish(batch, session, PlannedSessionStatus.ABANDONED, now);
-    return commit(batch, { workoutSessionId: session.id, session: abandoned });
+    const planned = await addPlannedFinish(batch, session, PlannedSessionStatus.ABANDONED, now);
+    return commit(batch, { workoutSessionId: session.id, session: abandoned, ...planned });
   }
 
   /* ---------- History (§10.1, §10.3): summaries only, no set queries ---------- */

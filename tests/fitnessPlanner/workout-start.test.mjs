@@ -483,8 +483,11 @@ describe("workout: live view", () => {
     assert.deepEqual(item.querySelectorAll("[data-fp-set-text]").map(node => node.textContent),
       ["Set 1 · 10 reps × 60 kg", "Set 2 · 8 reps × 60 kg"]);
     assert.deepEqual(item.querySelectorAll("[data-fp-set-state]").map(node => node.textContent), ["Saved", "Saved"]);
-    // Task 7B adds logging, correction, removal, and adding exercises; completion and abandon are Task 7C.
-    for (const name of liveActions(root)) assert.doesNotMatch(name, /complete|abandon|finish/, name);
+    // Task 7C: an ACTIVE workout offers Finish and Abandon (each opens a confirmation first).
+    assert.deepEqual(liveActions(root).filter(name => /complete|abandon|finish/.test(name)),
+      ["open-complete", "open-abandon", "confirm-finish", "close-finish"]);
+    assert.equal(isShown(hook(root, "live-finish")), true);
+    assert.equal(isShown(hook(root, "finish-panel")), false, "nothing happens before an explicit choice");
   });
 
   it("shows pending and cache-only states without claiming they are confirmed", async () => {

@@ -1,4 +1,4 @@
-// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, 6A, 6B, 7A, and 7B).
+// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, 6A, 6B, and 7A–7C).
 //
 // - node:module hooks replace the browser-only imports: the Firebase CDN
 //   modules, the shared public/js/firebase.js, and (for the controller only)
@@ -13,7 +13,8 @@ import { readFileSync } from "node:fs";
 import {
   ValidationError, LifecycleKind, validateExercise, validateRoutine, validateWeeklyTemplate,
   validatePlannedSession, planTemplateApplication, compareLocalDates, transition,
-  validateWorkoutSession, buildSnapshotItems, todayLocal, validateSet, buildSetId, validateSnapshotItems
+  validateWorkoutSession, buildSnapshotItems, todayLocal, validateSet, buildSetId, validateSnapshotItems,
+  completeWorkoutSession
 } from "../../public/modules/fitnessPlanner/fitnessPlanner.engine.js";
 
 export const MODULE_DIR = new URL("../../public/modules/fitnessPlanner/", import.meta.url);
@@ -47,7 +48,7 @@ const stubs = {
     };
     export const googleProvider = {};`,
   service: `
-    export { classifyError, ErrorCategory, FitnessServiceError, ServiceErrorCode } from ${JSON.stringify(SERVICE_URL)};
+    export { classifyError, ErrorCategory, FitnessServiceError, ServiceErrorCode, PlannedSessionIssue } from ${JSON.stringify(SERVICE_URL)};
     export function createFitnessService(args) { return globalThis.__fp.createService(args); }`
 };
 const dataUrl = source => `data:text/javascript,${encodeURIComponent(source)}`;
@@ -634,9 +635,9 @@ export function createFakeService(initial = [], {
     subscriptions: [],
     serverConfirmed: true,
     holdEmit: false,
-    workoutHold: { start: false, active: false, unplanned: false },
-    workoutHeld: { start: [], active: [], unplanned: [] },
-    workoutFail: { start: null, active: null, unplanned: null, subscribe: null },
+    workoutHold: { start: false, active: false, unplanned: false, finish: false },
+    workoutHeld: { start: [], active: [], unplanned: [], finish: [] },
+    workoutFail: { start: null, active: null, unplanned: null, subscribe: null, finish: null },
 
     async startPlannedWorkout(plannedSessionId, now) {
       service.workoutCalls.push({ op: "startPlanned", id: plannedSessionId, now });
@@ -780,8 +781,62 @@ export function createFakeService(initial = [], {
       workoutStore.set(session.id, { ...clone(stored), items: { ...clone(stored.items), [item.occurrenceId]: clone(item) } });
       const write = workoutWrite(item.occurrenceId, () => workoutStore.set(session.id, before), "addItem");
       return { workoutSessionId: session.id, occurrenceId: item.occurrenceId, write };
+    },
+
+    /* ---------- Completion and abandonment (Task 7C) ----------
+     * Mirror the service: read the stored workout (NOT_FOUND / INVALID_DOCUMENT),
+     * the engine transition (ValidationError when not ACTIVE), the summary from
+     * the stored sets, and R1: a missing, invalid, or non-STARTED planned
+     * session is left untouched and reported. Both documents change at once
+     * (one "batch"); a rejected write reverts both. Not emitted (tests emit).
+     */
+    async completeWorkout(workoutSessionId, now) {
+      return finishWorkout("complete", workoutSessionId, now);
+    },
+
+    async abandonWorkout(workoutSessionId, now) {
+      return finishWorkout("abandon", workoutSessionId, now);
     }
   };
+
+  async function finishWorkout(kind, workoutSessionId, now) {
+    service.workoutCalls.push({ op: kind, id: workoutSessionId, now });
+    if (service.workoutHold.finish) { const d = deferred(); service.workoutHeld.finish.push(d); await d.promise; }
+    if (service.workoutFail.finish) throw service.workoutFail.finish;
+    if (service.invalidWorkouts.some(record => record.id === workoutSessionId)) {
+      throw new FitnessServiceError(ServiceErrorCode.INVALID_DOCUMENT, "Workout session could not be read.");
+    }
+    const session = workoutStore.get(workoutSessionId);
+    if (!session) throw new FitnessServiceError(ServiceErrorCode.NOT_FOUND, "Workout session not found.");
+    const next = kind === "complete"
+      ? completeWorkoutSession(session, setStore.get(workoutSessionId) ?? [], now)
+      : transition(LifecycleKind.WORKOUT_SESSION, session, "ABANDONED", now);
+    validateWorkoutSession(next);
+
+    let planned = { plannedSessionUpdated: null, plannedSessionIssue: null };
+    let plannedBefore;
+    if (session.origin === "PLANNED") {
+      const id = session.plannedSessionId;
+      const invalidRecord = service.invalidPlanned.find(record => record.id === id);
+      const stored = plannedStore.get(id);
+      const issue = extra => ({ plannedSessionUpdated: false, plannedSessionIssue: { plannedSessionId: id, ...extra } });
+      if (invalidRecord) planned = issue({ reason: "INVALID", detail: invalidRecord.reason });
+      else if (!stored) planned = issue({ reason: "MISSING" });
+      else if (stored.status !== "STARTED") planned = issue({ reason: "NOT_STARTED", status: stored.status });
+      else {
+        plannedBefore = clone(stored);
+        plannedStore.set(id, { ...clone(stored), status: kind === "complete" ? "COMPLETED" : "ABANDONED" });
+        planned = { plannedSessionUpdated: true, plannedSessionIssue: null };
+      }
+    }
+    const before = clone(session);
+    workoutStore.set(workoutSessionId, clone(next));
+    const write = workoutWrite(workoutSessionId, () => {
+      workoutStore.set(workoutSessionId, before);
+      if (plannedBefore) plannedStore.set(plannedBefore.id, plannedBefore);
+    }, kind);
+    return { workoutSessionId, session: next, ...planned, write };
+  }
 
   function requireActiveWorkout(session) {
     if (session?.status !== "ACTIVE") {

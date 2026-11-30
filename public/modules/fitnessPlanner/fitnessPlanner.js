@@ -8,12 +8,12 @@
 
 import { auth, db } from "../../js/firebase.js";
 import { getCurrentUser } from "../../js/auth.js";
-import { createFitnessService, classifyError, ErrorCategory } from "./fitnessPlanner.service.js";
+import { createFitnessService, classifyError, ErrorCategory, PlannedSessionIssue } from "./fitnessPlanner.service.js";
 import {
   SCHEMA_VERSION, TrackingType, Laterality, ValidationError, createLocalId,
   PlannedSessionStatus, PlannedSessionOrigin, TemplateSkipReason, WorkoutStatus, WorkoutOrigin, ItemSource, Side,
   todayLocal, addDays, weekStartOf, weekDates, isoWeekday, parseLocalDate, compareLocalDates,
-  isValidLocalDate, buildSnapshotItems, buildAddedItem, buildSetId, WeightUnit
+  isValidLocalDate, buildSnapshotItems, buildAddedItem, buildSetId, WeightUnit, countUnfinishedSets
 } from "./fitnessPlanner.engine.js";
 
 const ROOT_ID = "fitness-planner";
@@ -188,7 +188,11 @@ const actions = Object.freeze({
   "keep-set": (ctx, target) => keepSet(ctx, target.dataset.fpId),
   "confirm-remove": (ctx, target) => removeSet(ctx, target.dataset.fpId),
   "open-add-exercise": ctx => openAddExercise(ctx),
-  "close-add-exercise": ctx => closeAddExercise(ctx)
+  "close-add-exercise": ctx => closeAddExercise(ctx),
+  "open-complete": ctx => openFinish(ctx, "complete"),
+  "open-abandon": ctx => openFinish(ctx, "abandon"),
+  "close-finish": ctx => closeFinish(ctx),
+  "confirm-finish": ctx => confirmFinish(ctx)
 });
 
 function bindEvents(ctx) {
@@ -264,7 +268,9 @@ const WORKOUT_PARTS = Object.freeze([
   "unplanned-submit", "unplanned-back", "live", "live-title", "live-meta", "live-warning", "live-loading",
   "live-problem", "live-problem-text", "live-retry", "live-state", "live-sync", "live-items", "live-empty",
   "live-invalid", "live-invalid-summary", "live-invalid-list", "live-add", "add-open", "add-form", "add-loading",
-  "add-exercise", "add-empty", "add-error", "add-submit", "add-cancel"
+  "add-exercise", "add-empty", "add-error", "add-submit", "add-cancel", "live-close", "live-outcome", "live-finish",
+  "complete-open", "abandon-open", "finish-panel", "finish-title", "finish-text", "finish-summary", "finish-overall",
+  "finish-warnings", "finish-error", "finish-confirm", "finish-cancel"
 ]);
 const OUTDATED_MARKUP_MESSAGE =
   "This page has an outdated copy of the Fitness Planner. Reload the page. If this keeps happening, clear the browser's cached files.";
@@ -2962,7 +2968,11 @@ function openWorkout(ctx, workoutSessionId, { warning = null } = {}) {
     entryErrors: new Map(),
     editing: null,
     confirmRemove: null,
-    adding: null
+    adding: null,
+    // Task 7C: the open completion/abandon confirmation ({ kind, running, error })
+    // and the planned-session outcome of a finished lifecycle operation (R1).
+    finish: null,
+    outcome: null
   };
   ctx.workout.view = view;
   renderWorkout(ctx);
@@ -3018,7 +3028,7 @@ function releaseView(ctx) {
 
 /** Back to the plan. The workout itself is not changed. */
 function closeWorkout(ctx) {
-  if (!ctx.workout.view) return;
+  if (!ctx.workout.view || ctx.workout.view.finish?.running) return;
   releaseView(ctx);
   renderWorkout(ctx);
   loadWeek(ctx);
@@ -3139,11 +3149,14 @@ function renderLive(ctx) {
   show(part(ctx, "live-sync"), sync !== null);
 
   const entries = valid ? liveItems(session, view.sets) : [];
-  const editable = valid && session.status === WorkoutStatus.ACTIVE;
+  const editable = valid && session.status === WorkoutStatus.ACTIVE && !view.finish?.running;
   const focused = focusKeyIn(part(ctx, "live-items"));
   part(ctx, "live-items").replaceChildren(...entries.map(entry => liveItem(view, entry, editable)));
   restoreFocus(part(ctx, "live-items"), focused);
   renderAddExercise(ctx, view, editable);
+  renderFinish(ctx, view, valid && session.status === WorkoutStatus.ACTIVE);
+  part(ctx, "live-outcome").textContent = view?.outcome ?? "";
+  show(part(ctx, "live-outcome"), Boolean(view?.outcome));
   show(part(ctx, "live-items"), entries.length > 0);
   show(part(ctx, "live-empty"), valid && entries.length === 0);
 
@@ -3379,7 +3392,7 @@ function sendSetWrite(ctx, view, record, send) {
 function logSet(ctx, key) {
   const view = ctx.workout.view;
   const session = activeSession(view);
-  if (!session) return;
+  if (!session || view.finish?.running) return;
   const [occurrenceId, sideToken] = String(key).split(":");
   const item = session.items[occurrenceId];
   const side = sideToken === "L" ? Side.LEFT : sideToken === "R" ? Side.RIGHT : null;
@@ -3467,7 +3480,7 @@ function saveCorrection(ctx) {
   const view = ctx.workout.view;
   const session = activeSession(view);
   const editing = view?.editing;
-  if (!session || !editing || setBusy(view, editing.setId)) return;
+  if (!session || !editing || setBusy(view, editing.setId) || view.finish?.running) return;
   const stored = view.sets.find(set => set.id === editing.setId);
   if (!stored) {
     editing.error = "This set no longer exists, so it cannot be corrected.";
@@ -3522,7 +3535,7 @@ function keepSet(ctx, setId) {
 function removeSet(ctx, setId) {
   const view = ctx.workout.view;
   const session = activeSession(view);
-  if (!session || setBusy(view, setId)) return;
+  if (!session || setBusy(view, setId) || view.finish?.running) return;
   const previous = view.writes.get(setId);
   const retrying = previous?.kind === "delete" && previous.status === "failed";
   if (view.confirmRemove !== setId && !retrying) return;
@@ -3832,7 +3845,7 @@ function closeAddExercise(ctx) {
 async function addExercise(ctx) {
   const view = ctx.workout.view;
   const adding = view?.adding;
-  if (!activeSession(view) || !adding || adding.loading || adding.saving) return;
+  if (!activeSession(view) || !adding || adding.loading || adding.saving || view.finish?.running) return;
   const exerciseId = part(ctx, "add-exercise").value;
   if (!adding.exercises.some(exercise => exercise.id === exerciseId)) {
     adding.error = "Choose an active exercise.";
@@ -3943,4 +3956,259 @@ function renderAddExercise(ctx, view, editable) {
   part(ctx, "add-submit").disabled = !adding || adding.loading || adding.saving || adding.exercises.length === 0;
   part(ctx, "add-submit").textContent = adding?.saving ? "Adding…" : "Add exercise";
   part(ctx, "add-cancel").disabled = Boolean(adding?.saving);
+}
+
+/* ===============================
+   COMPLETION AND ABANDONMENT (Task 7C; design §7.2, §9.3, §15; R1)
+   - Finish workout opens a summary: per item, logged sets and, for
+     prescribed items, unfinished sets from the engine's countUnfinishedSets()
+     (per side for unilateral items); ADDED items have no target and are never
+     counted as unfinished. Warnings: no sets logged (completion still
+     allowed), sets saved on this device but not yet on the server (included;
+     the completion batch is queued after them), cache-only data, values typed
+     but not logged, and an unsaved correction. Completion is refused while a
+     set write is saving or has failed, or while set records cannot be read or
+     summarized (the service would refuse them too).
+   - Confirm calls completeWorkout / abandonWorkout once (the service builds
+     and commits the batch; nothing is written here). Running: every workout
+     control is frozen and the view stays open. The result is reported as
+     "Saved on this device, syncing…" until the batch is acknowledged; a
+     rejection is reported, Firestore reverts the workout to ACTIVE, and the
+     user can try again. The week is reloaded after each outcome.
+   - R1: when the service reports plannedSessionUpdated === false, a separate
+     alert says the workout was finished but its planned session was not
+     updated (missing, unreadable, or no longer started) and was left as is.
+   - Abandon requires its own confirmation; sets are kept, nothing is deleted.
+     Finished workouts are read-only: no finish or abandon controls.
+================================ */
+
+const PLANNED_ISSUE_TEXT = Object.freeze({
+  [PlannedSessionIssue.MISSING]: () => "its planned session no longer exists",
+  [PlannedSessionIssue.INVALID]: () => "its planned session could not be read",
+  [PlannedSessionIssue.NOT_STARTED]: issue =>
+    `its planned session is now ${(STATUS_LABELS[issue.status] ?? issue.status).toLowerCase()}`
+});
+
+/** The R1 alert text, or null when the planned session was updated (or there is none). */
+export function plannedOutcomeText(kind, result) {
+  if (result?.plannedSessionUpdated !== false) return null;
+  const issue = result.plannedSessionIssue ?? {};
+  const why = PLANNED_ISSUE_TEXT[issue.reason]?.(issue) ?? "its planned session could not be updated";
+  const done = kind === "complete" ? "completed" : "abandoned";
+  return `The workout was ${done}, but ${why}, so the planned session was not updated. It was left unchanged.`;
+}
+
+/**
+ * Completion summary from the workout snapshot and its valid sets. Pure; uses
+ * countUnfinishedSets() for every prescribed item (unilateral sides counted
+ * independently). Returns `{ entries, loggedSets, unfinishedSets, error }`;
+ * `error` is set when the sets cannot be summarized (completion would be refused).
+ */
+export function buildCompletionSummary(session, sets) {
+  try {
+    const entries = liveItems(session, sets).map(({ item, sets: itemSets }) => ({
+      item,
+      logged: itemSets.length,
+      counts: countUnfinishedSets(item, itemSets)
+    }));
+    return {
+      entries,
+      loggedSets: entries.reduce((sum, entry) => sum + entry.logged, 0),
+      unfinishedSets: entries.reduce((sum, entry) => sum + (entry.counts?.unfinished ?? 0), 0),
+      error: null
+    };
+  } catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    return { entries: [], loggedSets: 0, unfinishedSets: 0, error: error.message };
+  }
+}
+
+const setCount = count => (count === 1 ? "1 set" : `${count} sets`);
+
+/** One summary line: "Bench press: 2 of 3 sets logged · 1 unfinished". */
+export function describeSummaryEntry({ item, logged, counts }) {
+  if (counts === null) {
+    return `${item.exerciseName} (added): ${logged === 0 ? "no sets logged" : `${setCount(logged)} logged`}`;
+  }
+  const unfinished = counts.unfinished === 0 ? "complete" : `${counts.unfinished} unfinished`;
+  if (counts.bySide === null) {
+    const done = logged === 0 ? "no sets logged" : `${counts.logged} of ${item.targetSets} sets logged`;
+    return `${item.exerciseName}: ${done} · ${unfinished}`;
+  }
+  const side = ({ logged: count }) => `${count} of ${item.targetSets}`;
+  const done = logged === 0 ? "no sets logged" : `left ${side(counts.bySide.LEFT)}, right ${side(counts.bySide.RIGHT)} sets logged`;
+  return `${item.exerciseName}: ${done} · ${unfinished}`;
+}
+
+/** Reasons completion cannot run now (shown, and the confirm button disabled). */
+function completionBlockers(view, summary) {
+  const blockers = [];
+  const records = [...view.writes.values()].filter(record => !record.observed);
+  if (records.some(record => record.status === "saving")) {
+    blockers.push("A set change is still saving. Wait until it shows as saved.");
+  }
+  const failed = records.filter(record => record.status === "failed");
+  if (failed.length) {
+    blockers.push(`${failed.length === 1 ? "A set change" : `${failed.length} set changes`} failed. Retry or discard ${failed.length === 1 ? "it" : "them"} first, so nothing is left out.`);
+  }
+  const orphans = view.sets.filter(set => !Object.hasOwn(view.session.items, set.occurrenceId)).length;
+  if (view.invalidSets.length + orphans > 0 || summary.error) {
+    blockers.push("Some set records could not be read or do not match this workout, so it cannot be completed until they are fixed. You can abandon it instead.");
+  }
+  return blockers;
+}
+
+/** Non-blocking warnings shown before completing. */
+function completionWarnings(view, summary) {
+  const warnings = [];
+  if (summary.loggedSets === 0) warnings.push("No sets have been logged. Completing records a workout with no sets.");
+  const pending = view.sets.filter(set => view.pendingIds.has(set.id)).length;
+  if (pending > 0 || view.sessionPending) {
+    warnings.push(`${pending > 0 ? `${setCount(pending)} ${pending === 1 ? "is" : "are"}` : "Changes are"} saved on this device but not yet on the server. ` +
+      "They are included, and the completion syncs after them when this device is online. Until then they exist only on this device.");
+  }
+  if (view.sessionFromCache || view.setsFromCache) {
+    warnings.push("This view shows data saved on this device. Sets logged on another device that have not synced here are not included.");
+  }
+  const typed = [...view.drafts.entries()].filter(([key, draft]) => {
+    const [occurrenceId, token] = key.split(":");
+    const side = token === "L" ? Side.LEFT : token === "R" ? Side.RIGHT : null;
+    return !openCreate(view, occurrenceId, side) && Object.values(draft).some(value => String(value ?? "").trim() !== "");
+  }).length;
+  if (typed > 0) warnings.push("Values typed but not logged are not included. Log them first if you did those sets.");
+  if (view.editing) warnings.push("The correction you are editing is not saved and is not included.");
+  return warnings;
+}
+
+function openFinish(ctx, kind) {
+  const view = ctx.workout.view;
+  if (!activeSession(view) || view.finish !== null) return;
+  view.finish = { kind, running: false, error: null };
+  view.confirmRemove = null;
+  renderWorkout(ctx);
+  part(ctx, "finish-title").focus();
+}
+
+function closeFinish(ctx) {
+  const view = ctx.workout.view;
+  if (!view?.finish || view.finish.running) return;
+  view.finish = null;
+  renderWorkout(ctx);
+}
+
+async function confirmFinish(ctx) {
+  const view = ctx.workout.view;
+  const finish = view?.finish;
+  const session = activeSession(view);
+  if (!session || !finish || finish.running) return;
+  const complete = finish.kind === "complete";
+  if (complete && completionBlockers(view, buildCompletionSummary(session, view.sets)).length) return;
+  const name = workoutName(session);
+  const done = complete ? "completed" : "abandoned";
+
+  finish.running = true;
+  finish.error = null;
+  view.outcome = null;
+  renderWorkout(ctx);
+  let result;
+  try {
+    result = complete
+      ? await ctx.service.completeWorkout(view.id, new Date())
+      : await ctx.service.abandonWorkout(view.id, new Date());
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (!(error instanceof ValidationError)) console.error(`Fitness Planner: workout could not be ${done}`, error);
+    if (view.finish !== finish) return;
+    finish.running = false;
+    const reason = error instanceof ValidationError && error.field === "status"
+      ? "The workout is no longer in progress."
+      : errorMessage(error, WORKOUT_ERROR_MESSAGES);
+    finish.error = `${name} was not ${done}. ${reason} Nothing was changed.`;
+    renderWorkout(ctx);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+
+  // Applied on this device; acknowledgement follows. The snapshot makes the view read-only.
+  view.finish = null;
+  view.outcome = plannedOutcomeText(finish.kind, result);
+  ctx.workout.notice = { kind: "info", text: `${name} ${done}. Saved on this device, syncing…` };
+  result.write.then(() => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    setWorkoutNotice(ctx, "info", `${name} ${done}.`);
+    loadWeek(ctx);
+  }, error => {
+    console.error(`Fitness Planner: workout ${done} write failed`, error);
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    // Firestore reverts the batch: the workout (and any planned session) is in progress again.
+    if (ctx.workout.view === view) view.outcome = null;
+    setWorkoutNotice(ctx, "error",
+      `${name} was not ${done}. ${errorMessage(error, WORKOUT_ERROR_MESSAGES)} It is still in progress; you can try again.`);
+    loadWeek(ctx);
+  });
+  renderWorkout(ctx);
+  loadWeek(ctx);
+}
+
+function renderFinish(ctx, view, active) {
+  const finish = active ? view.finish : null;
+  show(part(ctx, "live-finish"), active && finish === null);
+  show(part(ctx, "finish-panel"), finish !== null);
+  part(ctx, "live-close").disabled = Boolean(view?.finish?.running);
+  if (finish === null) {
+    part(ctx, "finish-summary").replaceChildren();
+    part(ctx, "finish-warnings").replaceChildren();
+    return;
+  }
+  const session = view.session;
+  const name = workoutName(session);
+  const complete = finish.kind === "complete";
+  let blockers = [];
+  if (complete) {
+    const summary = buildCompletionSummary(session, view.sets);
+    blockers = completionBlockers(view, summary);
+    part(ctx, "finish-title").textContent = `Complete ${name}?`;
+    part(ctx, "finish-text").textContent =
+      "Review what will be recorded. Unfinished sets are recorded as unfinished, not as zero. This cannot be undone.";
+    part(ctx, "finish-summary").replaceChildren(...summary.entries.map(entry => {
+      const line = element("li", entry.counts === null ? "fp-finish-added" : "", describeSummaryEntry(entry));
+      line.dataset.fpSummaryOccurrence = entry.item.occurrenceId;
+      return line;
+    }));
+    part(ctx, "finish-overall").textContent = summary.entries.length === 0
+      ? "This workout has no exercises."
+      : summary.unfinishedSets === 0
+        ? `${setCount(summary.loggedSets)} logged. All prescribed sets are done.`
+        : `${setCount(summary.loggedSets)} logged. ${setCount(summary.unfinishedSets)} of the prescription ${summary.unfinishedSets === 1 ? "is" : "are"} unfinished.`;
+    const warnings = [
+      ...blockers.map(text => ({ text, blocking: true })),
+      ...completionWarnings(view, summary).map(text => ({ text, blocking: false }))
+    ];
+    part(ctx, "finish-warnings").replaceChildren(...warnings.map(({ text, blocking }) => {
+      const line = element("li", blocking ? "fp-finish-blocker" : "fp-finish-warning", text);
+      line.dataset.fpFinishWarning = blocking ? "blocking" : "warning";
+      return line;
+    }));
+  } else {
+    const logged = view.sets.length;
+    part(ctx, "finish-title").textContent = `Abandon ${workoutLabel(session)}?`;
+    part(ctx, "finish-text").textContent =
+      "Abandoning ends this workout without completing it. " +
+      `Its ${logged === 1 ? "1 logged set is" : `${logged} logged sets are`} kept but not counted in history or personal bests` +
+      (session.origin === WorkoutOrigin.PLANNED ? ", and its planned session is marked Abandoned and cannot be restarted (you can start an unplanned workout instead)" : "") +
+      ". This cannot be undone.";
+    part(ctx, "finish-summary").replaceChildren();
+    part(ctx, "finish-overall").textContent = "";
+    part(ctx, "finish-warnings").replaceChildren();
+  }
+  part(ctx, "finish-error").textContent = finish.error ?? "";
+  show(part(ctx, "finish-error"), finish.error !== null);
+  const confirm = part(ctx, "finish-confirm");
+  confirm.textContent = finish.running
+    ? (complete ? "Completing…" : "Abandoning…")
+    : (complete ? "Complete workout" : "Abandon workout");
+  confirm.disabled = finish.running || blockers.length > 0;
+  const cancel = part(ctx, "finish-cancel");
+  cancel.textContent = complete ? "Back to workout" : "Keep workout";
+  cancel.disabled = finish.running;
 }

@@ -663,3 +663,50 @@
 .fp .fp-live-add .fp-form {
     margin-top: 8px;
 }
+
+/* --- Completion and abandonment (Task 7C) --- */
+
+.fp .fp-live-outcome {
+    padding: 8px 12px;
+    border-left: 4px solid var(--color-warning);
+    color: var(--color-warning);
+}
+
+.fp .fp-live-finish {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: var(--space);
+}
+
+.fp .fp-live-finish button,
+.fp .fp-live [data-fp-finish-panel] button {
+    min-height: 44px;
+}
+
+.fp .fp-live [data-fp-finish-panel] {
+    margin-top: var(--space);
+}
+
+.fp .fp-finish-summary,
+.fp .fp-finish-warnings {
+    margin: 8px 0;
+    padding-left: 1.25rem;
+    overflow-wrap: anywhere;
+}
+
+.fp .fp-finish-added {
+    color: var(--text-muted);
+}
+
+.fp .fp-finish-overall {
+    font-weight: 600;
+}
+
+.fp .fp-finish-warning {
+    color: var(--color-warning);
+}
+
+.fp .fp-finish-blocker {
+    color: var(--color-danger);
+}

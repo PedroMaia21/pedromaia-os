@@ -435,3 +435,146 @@ describe("service: workout write guards", () => {
     assert.deepEqual(fake.server.get(workoutPath(WID)).items.occaaaaaaaa1, benchItem, "existing items are kept");
   });
 });
+
+/* ---------- Completion and abandonment (§9.3; Task 7C; R1) ---------- */
+
+describe("service: completeWorkout and abandonWorkout", () => {
+  const SETS = `${workoutPath(WID)}/sets`;
+  const set = (overrides = {}) => ({
+    schemaVersion: 1, occurrenceId: "occaaaaaaaa1", exerciseId: "ex-bench", setNumber: 1, side: null,
+    trackingType: "WEIGHT_AND_REPS", reps: 10, weight: 60, weightUnit: "KG",
+    loggedAt: new Date(Date.UTC(2026, 9, 12, 8, 5)), correctedAt: null, ...overrides
+  });
+  const seedSet = (overrides = {}) => {
+    const value = set(overrides);
+    fake.seed(`${SETS}/${value.occurrenceId}_${value.setNumber}_B`, stored(value));
+  };
+  const startedPlanned = () => planned({ status: "STARTED", workoutSessionId: WID });
+  const writesTo = path => fake.log.filter(entry => entry.path === path);
+
+  it("completes in one batch: workout COMPLETED with summary, planned session COMPLETED", async () => {
+    seedPlanned(startedPlanned());
+    seedWorkout(workout());
+    seedSet();
+    const result = await service.completeWorkout(WID, NOW);
+    await result.write;
+
+    assert.equal(result.plannedSessionUpdated, true);
+    assert.equal(result.plannedSessionIssue, null);
+    assert.equal(fake.log.length, 2);
+    assert.deepEqual(new Set(fake.log.map(entry => entry.batch)), new Set([1]));
+    const [workoutWrite] = writesTo(workoutPath(WID));
+    assert.equal(workoutWrite.op, "update");
+    assert.deepEqual(Object.keys(workoutWrite.data).sort(),
+      ["completedAt", "completedExerciseIds", "performanceSummary", "status", "updatedAt"]);
+    assert.equal(workoutWrite.data.status, "COMPLETED");
+    assert.equal(workoutWrite.data.completedAt.toDate().getTime(), NOW.getTime());
+    assert.deepEqual(workoutWrite.data.completedExerciseIds, ["ex-bench"]);
+    assert.deepEqual(workoutWrite.data.performanceSummary["ex-bench"].occurrences[0].sets,
+      [{ setNumber: 1, side: null, reps: 10, weight: 60 }]);
+    const [plannedWrite] = writesTo(plannedPath(PID));
+    assert.deepEqual(Object.keys(plannedWrite.data).sort(), ["status", "updatedAt"]);
+    assert.equal(plannedWrite.data.status, "COMPLETED");
+    assert.equal(fake.server.get(plannedPath(PID)).status, "COMPLETED");
+  });
+
+  it("completes a workout with zero sets (empty summary)", async () => {
+    seedPlanned(startedPlanned());
+    seedWorkout(workout());
+    const result = await service.completeWorkout(WID, NOW);
+    assert.deepEqual(result.session.performanceSummary, {});
+    assert.deepEqual(writesTo(workoutPath(WID))[0].data.completedExerciseIds, []);
+  });
+
+  it("an unplanned workout touches no planned session", async () => {
+    seedWorkout(workout({ origin: "UNPLANNED", plannedSessionId: null }), undefined, "unplanned1");
+    const result = await service.completeWorkout("unplanned1", NOW);
+    assert.equal(result.plannedSessionUpdated, null);
+    assert.equal(result.plannedSessionIssue, null);
+    assert.equal(fake.log.length, 1);
+  });
+
+  it("includes set writes still pending on this device (offline) and queues the batch after them", async () => {
+    seedPlanned(startedPlanned());
+    seedWorkout(workout());
+    fake.goOffline();
+    const session = { id: WID, ...workout() };
+    const saved = service.saveSet(session, set({ setNumber: 2, reps: 12 }));
+    const result = await service.completeWorkout(WID, NOW);
+    assert.deepEqual(result.session.performanceSummary["ex-bench"].occurrences[0].sets.map(s => s.setNumber), [2]);
+    assert.deepEqual(fake.log.map(entry => entry.op), ["set", "update", "update"], "set first, then the batch");
+    fake.goOnline();
+    await Promise.all([saved.write, result.write]);
+    assert.equal(fake.server.get(workoutPath(WID)).status, "COMPLETED");
+  });
+
+  /* R1: the workout is finished on its own; the planned session is not written or repaired. */
+  const r1Cases = [
+    ["missing", null, { reason: "MISSING" }],
+    ["invalid (SKIPPED with a workoutSessionId, the D2 race)", planned({ status: "SKIPPED", workoutSessionId: WID }), { reason: "INVALID" }],
+    ["no longer STARTED (COMPLETED elsewhere)", planned({ status: "COMPLETED", workoutSessionId: WID }), { reason: "NOT_STARTED", status: "COMPLETED" }],
+    ["no longer STARTED (PLANNED)", planned(), { reason: "NOT_STARTED", status: "PLANNED" }]
+  ];
+  for (const op of ["completeWorkout", "abandonWorkout"]) {
+    for (const [label, plannedDoc, issue] of r1Cases) {
+      it(`R1 ${op}: planned session ${label} → workout finished, planned session untouched`, async () => {
+        if (plannedDoc) seedPlanned(plannedDoc);
+        seedWorkout(workout());
+        seedSet();
+        const before = fake.server.get(plannedPath(PID));
+        const result = await service[op](WID, NOW);
+        await result.write;
+
+        assert.equal(result.plannedSessionUpdated, false);
+        assert.equal(result.plannedSessionIssue.plannedSessionId, PID);
+        assert.equal(result.plannedSessionIssue.reason, issue.reason);
+        if (issue.status) assert.equal(result.plannedSessionIssue.status, issue.status);
+        if (issue.reason === "INVALID") assert.match(result.plannedSessionIssue.detail, /workoutSessionId/);
+        assert.equal(writesTo(plannedPath(PID)).length, 0, "nothing is written to the planned session");
+        assert.deepEqual(fake.server.get(plannedPath(PID)), before, "the planned session is byte-for-byte unchanged");
+        assert.equal(fake.log.length, 1);
+        assert.equal(fake.server.get(workoutPath(WID)).status, op === "completeWorkout" ? "COMPLETED" : "ABANDONED");
+      });
+    }
+  }
+
+  it("a failed planned-session read is a failure, not a fallback (offline, never cached)", async () => {
+    seedPlanned(startedPlanned(), { cache: false });
+    seedWorkout(workout());
+    fake.goOffline();
+    for (const op of ["completeWorkout", "abandonWorkout"]) {
+      await assert.rejects(service[op](WID, NOW), error => error.code === "unavailable", op);
+    }
+    assert.equal(fake.log.length, 0);
+  });
+
+  it("genuine workout problems still reject and write nothing", async () => {
+    await assert.rejects(service.completeWorkout(WID, NOW),
+      error => error instanceof FitnessServiceError && error.code === ServiceErrorCode.NOT_FOUND);
+    seedWorkout(completedWorkout());
+    await assert.rejects(service.completeWorkout(WID, NOW), ValidationError, "already completed");
+    await assert.rejects(service.abandonWorkout(WID, NOW), ValidationError, "completed cannot be abandoned");
+    seedWorkout(workout());
+    fake.seed(`${SETS}/broken_1_B`, { schemaVersion: 1, reps: "x" });
+    await assert.rejects(service.completeWorkout(WID, NOW),
+      error => error instanceof FitnessServiceError && error.code === ServiceErrorCode.INVALID_DOCUMENT);
+    await assert.rejects(service.completeWorkout(WID, new Date(NaN)), ValidationError);
+    assert.equal(fake.log.length, 0);
+  });
+
+  it("abandons in one batch without deleting the workout or its sets", async () => {
+    seedPlanned(startedPlanned());
+    seedWorkout(workout());
+    seedSet();
+    const result = await service.abandonWorkout(WID, NOW);
+    await result.write;
+    assert.equal(result.plannedSessionUpdated, true);
+    assert.equal(fake.log.length, 2);
+    assert.ok(fake.log.every(entry => entry.op === "update"), "no deletes");
+    const workoutWrite = writesTo(workoutPath(WID))[0];
+    assert.deepEqual(Object.keys(workoutWrite.data).sort(), ["abandonedAt", "status", "updatedAt"]);
+    assert.equal(fake.server.get(plannedPath(PID)).status, "ABANDONED");
+    assert.ok(fake.server.get(`${SETS}/occaaaaaaaa1_1_B`), "sets are kept");
+    await assert.rejects(service.abandonWorkout(WID, NOW), ValidationError, "already abandoned");
+  });
+});
