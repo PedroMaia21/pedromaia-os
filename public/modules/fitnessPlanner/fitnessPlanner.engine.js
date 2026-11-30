@@ -760,6 +760,56 @@ export function buildSnapshotItems(routine, exercisesById) {
   return items;
 }
 
+/**
+ * Builds an ADDED snapshot item (§6.5, §6.7) for `exercise`, to be added to a
+ * workout whose current items are `items`. Pure: the occurrenceId comes from
+ * `randomId` through createLocalId() and is regenerated only on a collision
+ * within `items`; `order` is max(order) + 1 (0 for an empty workout), so
+ * existing items keep their order. Targets are null (no prescription).
+ * Refuses (ValidationError) archived exercises (O6) and an exercise whose
+ * current trackingType or laterality differs from an occurrence of the same
+ * exercise already in `items`: buildPerformanceSummary() would reject that
+ * workout at completion. Nothing is repaired; inputs are not mutated.
+ */
+export function buildAddedItem(exercise, items, randomId) {
+  validateSnapshotItems(items);
+  validateExercise(exercise);
+  requireDocumentIdField(exercise.id, "exercise.id");
+  if (exercise.isArchived) fail("exercise.isArchived", "Archived exercises cannot be added.");
+  for (const item of Object.values(items)) {
+    if (item.exerciseId === exercise.id &&
+        (item.trackingType !== exercise.trackingType || item.laterality !== exercise.laterality)) {
+      fail("exercise", `${exercise.name} is already in this workout with a different tracking type or laterality, ` +
+        "so it cannot be added again.");
+    }
+  }
+  let occurrenceId = createLocalId(randomId);
+  for (let attempt = 1; Object.hasOwn(items, occurrenceId); attempt += 1) {
+    if (attempt >= MAX_LOCAL_ID_ATTEMPTS) fail("randomId", "Could not generate an unused occurrenceId.");
+    occurrenceId = createLocalId(randomId);
+  }
+  const orders = Object.values(items).map(item => item.order);
+  const item = {
+    occurrenceId,
+    order: orders.length ? Math.max(...orders) + 1 : 0,
+    exerciseId: exercise.id,
+    exerciseName: exercise.name,
+    trackingType: exercise.trackingType,
+    laterality: exercise.laterality,
+    source: ItemSource.ADDED,
+    targetSets: null,
+    repMin: null,
+    repMax: null,
+    targetWeight: null,
+    restSeconds: null,
+    notes: ""
+  };
+  validateSnapshotItems({ ...items, [occurrenceId]: item });
+  return item;
+}
+
+const MAX_LOCAL_ID_ATTEMPTS = 20;
+
 /* ===============================
    WEEKLY TEMPLATE APPLICATION PLANNING (§8.2)
    Pure planning only. Idempotency against the server depends on the caller
@@ -899,6 +949,46 @@ export function buildPerformanceSummary(items, sets) {
 export function listCompletedExerciseIds(summary) {
   requireObject(summary, "performanceSummary");
   return Object.keys(summary).sort();
+}
+
+/**
+ * Unfinished prescribed sets of one item (§6.8): targetSets − logged sets,
+ * never below zero, counted independently per side for UNILATERAL items.
+ * `sets` may hold sets of other items; only this occurrence's sets count, and
+ * each is validated against the item (a duplicate set identity is refused).
+ * ADDED items have no prescription: after validation they return null.
+ * Returns `{ logged, unfinished, bySide }`; `bySide` is null for bilateral
+ * items, else `{ LEFT: { logged, unfinished }, RIGHT: { logged, unfinished } }`
+ * and the totals are the sums of both sides. Inputs are not mutated.
+ */
+export function countUnfinishedSets(item, sets) {
+  requireObject(item, "item");
+  validateSnapshotItems({ [String(item.occurrenceId)]: item });
+  if (!Array.isArray(sets)) fail("sets", "sets must be an array.");
+  const logged = { [SIDE_TOKENS.BOTH]: 0, [SIDE_TOKENS.LEFT]: 0, [SIDE_TOKENS.RIGHT]: 0 };
+  const identities = new Set();
+  sets.forEach((set, i) => {
+    if (!isPlainObject(set)) fail(`sets[${i}]`, "Set must be an object.");
+    if (set.occurrenceId !== item.occurrenceId) return;
+    validateSet(set, item);
+    const identity = buildSetId(set.occurrenceId, set.setNumber, set.side);
+    if (identities.has(identity)) fail(`sets[${i}]`, `Duplicate set ${identity}.`);
+    identities.add(identity);
+    logged[identity.slice(-1)] += 1;
+  });
+  if (item.source === ItemSource.ADDED) return null;
+  const remaining = count => Math.max(0, item.targetSets - count);
+  if (item.laterality !== Laterality.UNILATERAL) {
+    const count = logged[SIDE_TOKENS.BOTH];
+    return { logged: count, unfinished: remaining(count), bySide: null };
+  }
+  const left = { logged: logged[SIDE_TOKENS.LEFT], unfinished: remaining(logged[SIDE_TOKENS.LEFT]) };
+  const right = { logged: logged[SIDE_TOKENS.RIGHT], unfinished: remaining(logged[SIDE_TOKENS.RIGHT]) };
+  return {
+    logged: left.logged + right.logged,
+    unfinished: left.unfinished + right.unfinished,
+    bySide: { [Side.LEFT]: left, [Side.RIGHT]: right }
+  };
 }
 
 /* ===============================

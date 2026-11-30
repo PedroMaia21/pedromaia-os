@@ -1,4 +1,4 @@
-// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, 6A, 6B, and 7A).
+// Shared harness for Fitness Planner UI-controller tests (Tasks 4, 4B, 5, 6A, 6B, 7A, and 7B).
 //
 // - node:module hooks replace the browser-only imports: the Firebase CDN
 //   modules, the shared public/js/firebase.js, and (for the controller only)
@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import {
   ValidationError, LifecycleKind, validateExercise, validateRoutine, validateWeeklyTemplate,
   validatePlannedSession, planTemplateApplication, compareLocalDates, transition,
-  validateWorkoutSession, buildSnapshotItems, todayLocal
+  validateWorkoutSession, buildSnapshotItems, todayLocal, validateSet, buildSetId, validateSnapshotItems
 } from "../../public/modules/fitnessPlanner/fitnessPlanner.engine.js";
 
 export const MODULE_DIR = new URL("../../public/modules/fitnessPlanner/", import.meta.url);
@@ -370,10 +370,11 @@ export function createFakeService(initial = [], {
   }
 
   /** Records a workout write; a rejection runs `revert`, as Firestore does. */
-  function workoutWrite(id, revert) {
+  function workoutWrite(id, revert, kind = "start") {
     const write = deferred();
     const entry = {
       id,
+      kind,
       resolve: () => write.resolve(),
       reject: error => { revert(); write.reject(error); }
     };
@@ -732,8 +733,61 @@ export function createFakeService(initial = [], {
 
     failSubscription(kind, id, error) {
       for (const sub of service.listening(kind, id)) sub.onError(error);
+    },
+
+    /* ---------- Set and item writes (Task 7B) ----------
+     * Mirror the service: ACTIVE sessions only (FitnessServiceError
+     * INVALID_STATE), engine validation, deterministic set IDs, field-level
+     * item add. Writes apply to the stores at once but are NOT emitted: tests
+     * deliver the local snapshot with emitSets / emitWorkout, so "written" and
+     * "observed" can be tested apart. A rejected write reverts the store.
+     */
+    saveSet(session, set) {
+      service.workoutCalls.push({ op: "saveSet", sessionStatus: session?.status, set: clone(set) });
+      requireActiveWorkout(session);
+      const item = session.items[set?.occurrenceId];
+      if (!item) throw new ValidationError("occurrenceId", `No item ${String(set?.occurrenceId)} in this workout.`);
+      validateSet(set, item);
+      const setId = buildSetId(set.occurrenceId, set.setNumber, set.side);
+      const before = (setStore.get(session.id) ?? []).map(clone);
+      const { id: _ignored, ...fields } = set;
+      setStore.set(session.id, [...before.filter(stored => stored.id !== setId), { id: setId, ...clone(fields) }]);
+      const write = workoutWrite(setId, () => setStore.set(session.id, before), "saveSet");
+      return { workoutSessionId: session.id, setId, write };
+    },
+
+    deleteSet(session, { occurrenceId, setNumber, side }) {
+      service.workoutCalls.push({ op: "deleteSet", sessionStatus: session?.status, occurrenceId, setNumber, side });
+      requireActiveWorkout(session);
+      const setId = buildSetId(occurrenceId, setNumber, side);
+      const before = (setStore.get(session.id) ?? []).map(clone);
+      setStore.set(session.id, before.filter(stored => stored.id !== setId));
+      const write = workoutWrite(setId, () => setStore.set(session.id, before), "deleteSet");
+      return { workoutSessionId: session.id, setId, write };
+    },
+
+    addWorkoutItem(session, item) {
+      service.workoutCalls.push({ op: "addItem", sessionStatus: session?.status, item: clone(item) });
+      requireActiveWorkout(session);
+      if (item?.source !== "ADDED") throw new ValidationError("source", "Only ADDED items can be added to a workout.");
+      if (Object.hasOwn(session.items, item.occurrenceId)) {
+        throw new ValidationError("occurrenceId", `Item ${item.occurrenceId} already exists in this workout.`);
+      }
+      const items = { ...session.items, [item.occurrenceId]: item };
+      validateSnapshotItems(items);
+      const stored = workoutStore.get(session.id);
+      const before = clone(stored);
+      workoutStore.set(session.id, { ...clone(stored), items: { ...clone(stored.items), [item.occurrenceId]: clone(item) } });
+      const write = workoutWrite(item.occurrenceId, () => workoutStore.set(session.id, before), "addItem");
+      return { workoutSessionId: session.id, occurrenceId: item.occurrenceId, write };
     }
   };
+
+  function requireActiveWorkout(session) {
+    if (session?.status !== "ACTIVE") {
+      throw new FitnessServiceError(ServiceErrorCode.INVALID_STATE, `Workout session ${session?.id} is ${session?.status}, not ACTIVE.`);
+    }
+  }
 
   function subscribe(kind, id, onNext, onError, initial) {
     service.workoutCalls.push({ op: `subscribe-${kind}`, id });

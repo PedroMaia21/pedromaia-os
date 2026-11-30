@@ -564,3 +564,102 @@
 .fp .fp-live-set-pending {
     color: var(--text-muted);
 }
+
+/* --- Set logging and adding exercises (Task 7B) --- */
+
+.fp .fp-live-set {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+}
+
+.fp .fp-live-set-text {
+    font-weight: 600;
+}
+
+.fp .fp-live-set-state {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.fp .fp-live-set-saved .fp-live-set-state {
+    color: var(--color-success);
+}
+
+.fp .fp-live-set-failed .fp-live-set-state {
+    color: var(--color-danger);
+}
+
+.fp .fp-live-set-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-left: auto;
+}
+
+.fp .fp-set-entry {
+    margin-top: 12px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.fp .fp-set-correction {
+    flex-basis: 100%;
+    margin-top: 4px;
+}
+
+.fp .fp-entry-title {
+    margin: 0 0 4px 0;
+    font-weight: 600;
+}
+
+.fp .fp-entry-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+}
+
+.fp .fp-entry-field {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 6rem;
+    min-width: 0;
+    font-size: 0.85rem;
+}
+
+/* Large targets for use between sets on a phone. */
+.fp .fp-entry-field input {
+    width: 100%;
+    min-height: 44px;
+    font-size: 1.1rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.fp .fp-set-entry button,
+.fp .fp-live-set-actions button,
+.fp .fp-live-add > button {
+    min-height: 44px;
+}
+
+/* Prefilled values must not look like values the user typed. */
+.fp .fp-entry-field input.fp-prefilled {
+    font-style: italic;
+    color: var(--text-muted);
+    border-style: dashed;
+}
+
+.fp .fp-prefill-note,
+.fp .fp-entry-status {
+    margin: 4px 0 0 0;
+    font-size: 0.85rem;
+}
+
+.fp .fp-live-add {
+    margin-top: var(--space);
+}
+
+.fp .fp-live-add .fp-form {
+    margin-top: 8px;
+}

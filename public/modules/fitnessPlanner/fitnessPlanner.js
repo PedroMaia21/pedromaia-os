@@ -13,7 +13,7 @@ import {
   SCHEMA_VERSION, TrackingType, Laterality, ValidationError, createLocalId,
   PlannedSessionStatus, PlannedSessionOrigin, TemplateSkipReason, WorkoutStatus, WorkoutOrigin, ItemSource, Side,
   todayLocal, addDays, weekStartOf, weekDates, isoWeekday, parseLocalDate, compareLocalDates,
-  isValidLocalDate, buildSnapshotItems
+  isValidLocalDate, buildSnapshotItems, buildAddedItem, buildSetId, WeightUnit
 } from "./fitnessPlanner.engine.js";
 
 const ROOT_ID = "fitness-planner";
@@ -180,7 +180,15 @@ const actions = Object.freeze({
   "close-unplanned": ctx => closeUnplanned(ctx),
   "open-workout": (ctx, target) => openBlockingWorkout(ctx, target.dataset.fpId),
   "close-workout": ctx => closeWorkout(ctx),
-  "reload-workout": ctx => reloadWorkout(ctx)
+  "reload-workout": ctx => reloadWorkout(ctx),
+  "discard-set": (ctx, target) => discardFailedSet(ctx, target.dataset.fpEntry),
+  "edit-set": (ctx, target) => openCorrection(ctx, target.dataset.fpId),
+  "cancel-edit": ctx => closeCorrection(ctx),
+  "remove-set": (ctx, target) => askRemoveSet(ctx, target.dataset.fpId),
+  "keep-set": (ctx, target) => keepSet(ctx, target.dataset.fpId),
+  "confirm-remove": (ctx, target) => removeSet(ctx, target.dataset.fpId),
+  "open-add-exercise": ctx => openAddExercise(ctx),
+  "close-add-exercise": ctx => closeAddExercise(ctx)
 });
 
 function bindEvents(ctx) {
@@ -201,6 +209,16 @@ function bindEvents(ctx) {
     else if (event.target.closest?.("[data-fp-move-form]")) saveMove(ctx);
     else if (event.target.closest?.("[data-fp-manual-form]")) saveManual(ctx);
     else if (event.target.closest?.("[data-fp-unplanned-form]")) startUnplanned(ctx);
+    else if (event.target.closest?.("[data-fp-set-form]")) logSet(ctx, event.target.closest("[data-fp-set-form]").dataset.fpEntry);
+    else if (event.target.closest?.("[data-fp-edit-form]")) saveCorrection(ctx);
+    else if (event.target.closest?.("[data-fp-add-form]")) addExercise(ctx);
+  }, { signal: ctx.abort.signal });
+
+  // Task 7B: typed set values are kept in the view state, so re-renders driven
+  // by snapshots never lose them. No re-render here (it would move the caret).
+  ctx.root.addEventListener("input", event => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    trackEntryInput(ctx, event.target);
   }, { signal: ctx.abort.signal });
 }
 
@@ -245,7 +263,8 @@ const WORKOUT_PARTS = Object.freeze([
   "unplanned-routine", "unplanned-blocking", "unplanned-blocking-list", "unplanned-unreadable", "unplanned-error",
   "unplanned-submit", "unplanned-back", "live", "live-title", "live-meta", "live-warning", "live-loading",
   "live-problem", "live-problem-text", "live-retry", "live-state", "live-sync", "live-items", "live-empty",
-  "live-invalid", "live-invalid-summary", "live-invalid-list"
+  "live-invalid", "live-invalid-summary", "live-invalid-list", "live-add", "add-open", "add-form", "add-loading",
+  "add-exercise", "add-empty", "add-error", "add-submit", "add-cancel"
 ]);
 const OUTDATED_MARKUP_MESSAGE =
   "This page has an outdated copy of the Fitness Planner. Reload the page. If this keeps happening, clear the browser's cached files.";
@@ -2932,8 +2951,18 @@ function openWorkout(ctx, workoutSessionId, { warning = null } = {}) {
     sets: [],
     invalidSets: [],
     pendingIds: new Set(),
+    setsFromCache: false,
     error: null,
-    unsubscribers: []
+    unsubscribers: [],
+    // Task 7B: set writes by set ID (see logSet), typed entry values by entry
+    // key, per-entry errors, the open correction, the pending removal
+    // confirmation, and the add-exercise form.
+    writes: new Map(),
+    drafts: new Map(),
+    entryErrors: new Map(),
+    editing: null,
+    confirmRemove: null,
+    adding: null
   };
   ctx.workout.view = view;
   renderWorkout(ctx);
@@ -2958,6 +2987,7 @@ function subscribeView(ctx, view) {
       view.session = snapshot.session;
       view.sessionPending = snapshot.hasPendingWrites;
       view.sessionFromCache = snapshot.fromCache;
+      reconcileAdd(ctx, view);
       renderWorkout(ctx);
     }, failed)));
     view.unsubscribers.push(ctx.track(ctx.service.subscribeWorkoutSets(view.id, snapshot => {
@@ -2965,6 +2995,8 @@ function subscribeView(ctx, view) {
       view.sets = snapshot.docs;
       view.invalidSets = snapshot.invalid;
       view.pendingIds = snapshot.pendingIds;
+      view.setsFromCache = snapshot.fromCache;
+      reconcileWrites(view);
       renderWorkout(ctx);
     }, failed)));
   } catch (error) {
@@ -3102,12 +3134,16 @@ function renderLive(ctx) {
   // §9.2: pending writes and cache-only data are stated, never presented as confirmed.
   let sync = null;
   if (valid && (view.sessionPending || view.pendingIds.size > 0)) sync = "Saved on this device, syncing…";
-  else if (valid && view.sessionFromCache) sync = "Showing data saved on this device. Changes from other devices may not be included yet.";
+  else if (valid && (view.sessionFromCache || view.setsFromCache)) sync = "Showing data saved on this device. Changes from other devices may not be included yet.";
   part(ctx, "live-sync").textContent = sync ?? "";
   show(part(ctx, "live-sync"), sync !== null);
 
   const entries = valid ? liveItems(session, view.sets) : [];
-  part(ctx, "live-items").replaceChildren(...entries.map(entry => liveItem(entry, view.pendingIds)));
+  const editable = valid && session.status === WorkoutStatus.ACTIVE;
+  const focused = focusKeyIn(part(ctx, "live-items"));
+  part(ctx, "live-items").replaceChildren(...entries.map(entry => liveItem(view, entry, editable)));
+  restoreFocus(part(ctx, "live-items"), focused);
+  renderAddExercise(ctx, view, editable);
   show(part(ctx, "live-items"), entries.length > 0);
   show(part(ctx, "live-empty"), valid && entries.length === 0);
 
@@ -3126,7 +3162,7 @@ function renderLive(ctx) {
   show(part(ctx, "live-invalid"), problems.length > 0);
 }
 
-function liveItem({ item, sets }, pendingIds) {
+function liveItem(view, { item, sets }, editable) {
   const node = element("li", "fp-live-item");
   node.dataset.fpOccurrenceId = item.occurrenceId;
   const heading = element("div", "fp-exercise-heading");
@@ -3149,15 +3185,10 @@ function liveItem({ item, sets }, pendingIds) {
   node.append(summary);
   if (sets.length > 0) {
     const list = element("ol", "fp-live-sets");
-    list.append(...sets.map(set => {
-      const pending = pendingIds.has(set.id);
-      const row = element("li", `fp-live-set${pending ? " fp-live-set-pending" : ""}`,
-        `Set ${set.setNumber} · ${describeSet(set)}${pending ? " · saved on this device, syncing…" : ""}`);
-      row.dataset.fpSetId = set.id;
-      return row;
-    }));
+    list.append(...sets.map(set => setRow(view, item, set, editable)));
     node.append(list);
   }
+  if (editable) node.append(...itemSides(item).map(side => entryForm(view, item, side)));
   return node;
 }
 
@@ -3165,4 +3196,751 @@ function startButton(action, text, ariaLabel, id, disabled) {
   const button = occurrenceButton(action, text, ariaLabel, id, disabled);
   button.className = "btn-primary btn-sm";
   return button;
+}
+
+/* ===============================
+   SET LOGGING, CORRECTION, REMOVAL, ADDING EXERCISES (Task 7B; design §6.5–§6.8, §9.2)
+   - Identity: a set's ID is buildSetId(occurrenceId, setNumber, side). A new
+     set takes max(setNumber) + 1 for its occurrence and side, over the
+     snapshot and every write still tracked (so numbers are never reused while
+     a write is open). Unilateral items have a Left and a Right entry.
+   - Writes go through saveSet / deleteSet / addWorkoutItem with the latest
+     session snapshot. Each set write is tracked in `view.writes` by set ID:
+     `saving` until the local sets snapshot shows it ("observed"), then the
+     snapshot's metadata decides: pending → "Saved on this device, syncing…",
+     otherwise "Saved". The write promise alone never marks a set saved and
+     never clears an input. A rejected write becomes `failed`: the values
+     stay, and Retry re-sends the same set ID (and, for a new set, the same
+     loggedAt). Nothing is retried automatically.
+   - Corrections re-save the stored set with new reps/weight: same ID, same
+     loggedAt, correctedAt stays null (Task 9 handles corrections after completion).
+   - Removal needs a second tap; the row stays, marked "Removing…", until the
+     snapshot no longer has it. Numbers are never reassigned.
+   - Entry values are prefilled from the latest set of the same exercise and
+     side in this workout, marked as prefilled, and never saved without Log set.
+================================ */
+
+/** Entry sides of an item: Left and Right for unilateral items, else one entry (null). */
+export function itemSides(item) {
+  return item.laterality === Laterality.UNILATERAL ? [Side.LEFT, Side.RIGHT] : [null];
+}
+
+/** `<occurrenceId>:<B|L|R>`, the side token of the set ID (§5.3). */
+export function entryKey(occurrenceId, side) {
+  return `${occurrenceId}:${side === Side.LEFT ? "L" : side === Side.RIGHT ? "R" : "B"}`;
+}
+
+/** max(setNumber) + 1 for one occurrence and side (§6.8); gaps are kept, never filled. */
+export function nextSetNumber(sets, occurrenceId, side) {
+  let max = 0;
+  for (const set of sets) {
+    if (set.occurrenceId === occurrenceId && set.side === side && set.setNumber > max) max = set.setNumber;
+  }
+  return max + 1;
+}
+
+/** Latest set (by loggedAt, then set number) of `exerciseId` on `side` in these sets, or null. */
+export function latestSetFor(sets, exerciseId, side) {
+  let latest = null;
+  for (const set of sets) {
+    if (set.exerciseId !== exerciseId || set.side !== side) continue;
+    if (latest === null || set.loggedAt > latest.loggedAt ||
+        (set.loggedAt.getTime() === latest.loggedAt.getTime() && set.setNumber > latest.setNumber)) latest = set;
+  }
+  return latest;
+}
+
+/**
+ * Parses typed values. Reps: a whole number ≥ 0. Weight (weighted exercises
+ * only): a number ≥ 0 in kg; a decimal comma is accepted. Returns
+ * `{ values: { reps, weight } }` (weight null for reps-only) or `{ field, error }`.
+ */
+export function parseSetEntry({ reps, weight }, weighted) {
+  const repsText = String(reps ?? "").trim();
+  if (!/^\d{1,4}$/.test(repsText)) return { field: "reps", error: "Enter the reps as a whole number (0 or more)." };
+  if (!weighted) return { values: { reps: Number(repsText), weight: null } };
+  const weightText = String(weight ?? "").trim().replace(",", ".");
+  if (!/^\d{1,4}(\.\d{1,3})?$/.test(weightText)) return { field: "weight", error: "Enter the weight in kg (0 or more)." };
+  return { values: { reps: Number(repsText), weight: Number(weightText) } };
+}
+
+/** Set (§6.8) for saveSet(); `loggedAt` is the first entry's time and is kept across retries. */
+export function setFromEntry(item, { setNumber, side, values, loggedAt }) {
+  const weighted = item.trackingType === TrackingType.WEIGHT_AND_REPS;
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    occurrenceId: item.occurrenceId,
+    exerciseId: item.exerciseId,
+    setNumber,
+    side,
+    trackingType: item.trackingType,
+    reps: values.reps,
+    weight: weighted ? values.weight : null,
+    weightUnit: weighted ? WeightUnit.KG : null,
+    loggedAt,
+    correctedAt: null
+  };
+}
+
+const SIDE_LABELS = Object.freeze({ [Side.LEFT]: "Left", [Side.RIGHT]: "Right" });
+
+/** The ACTIVE session of the open view, or null. */
+function activeSession(view) {
+  const session = view?.session;
+  return session && session.invalid !== true && session.status === WorkoutStatus.ACTIVE ? session : null;
+}
+
+/** Sets in the snapshot plus every tracked write, for numbering. */
+function numberingSets(view) {
+  return [...view.sets, ...view.writes.values()];
+}
+
+/** The tracked write of a new set for this entry that is not yet observed (saving or failed). */
+function openCreate(view, occurrenceId, side) {
+  for (const record of view.writes.values()) {
+    if (record.kind === "create" && !record.observed && record.occurrenceId === occurrenceId && record.side === side) {
+      return record;
+    }
+  }
+  return null;
+}
+
+/** True when the local sets snapshot reflects the write. */
+function isObserved(view, record) {
+  const stored = view.sets.find(set => set.id === record.setId);
+  if (record.kind === "delete") return stored === undefined;
+  return stored !== undefined && stored.reps === record.set.reps && stored.weight === record.set.weight;
+}
+
+/** Marks writes the snapshot now shows as observed; drops those also acknowledged. */
+function reconcileWrites(view) {
+  for (const record of view.writes.values()) {
+    if (record.status !== "saving" || record.observed || !isObserved(view, record)) continue;
+    record.observed = true;
+    if (record.kind === "create") {
+      // §9.2: the entry is cleared only now; the next set is prefilled from this one.
+      view.drafts.delete(entryKey(record.occurrenceId, record.side));
+      view.entryErrors.delete(entryKey(record.occurrenceId, record.side));
+    } else if (record.kind === "correct" && view.editing?.setId === record.setId) {
+      view.editing = null;
+    }
+  }
+  for (const [setId, record] of view.writes) {
+    if (record.observed && record.acknowledged) view.writes.delete(setId);
+  }
+}
+
+const describeSetWrite = record =>
+  `Set ${record.setNumber}${record.side ? ` (${SIDE_LABELS[record.side].toLowerCase()})` : ""}`;
+
+/** Follows one set write's acknowledgement. `record` is the tracked write. */
+function followSetWrite(ctx, view, record, write) {
+  write.then(() => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    record.acknowledged = true;
+    if (view.writes.get(record.setId) === record && record.observed) view.writes.delete(record.setId);
+    if (ctx.workout.view === view) renderWorkout(ctx);
+  }, error => {
+    console.error("Fitness Planner: set write failed", error);
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (view.writes.get(record.setId) !== record) return; // superseded by a retry
+    const message = errorMessage(error, WORKOUT_ERROR_MESSAGES);
+    record.status = "failed";
+    record.observed = false;
+    record.error = message;
+    if (record.kind === "create") {
+      // Firestore reverts the set; the entered values come back for Retry.
+      view.drafts.set(entryKey(record.occurrenceId, record.side), { ...record.entry });
+    } else if (record.kind === "correct" && view.editing === null) {
+      view.editing = { setId: record.setId, draft: { ...record.entry }, error: null };
+    }
+    if (ctx.workout.view === view) renderWorkout(ctx);
+    else setWorkoutNotice(ctx, "error", `${describeSetWrite(record)} was not saved. ${message}`);
+  });
+}
+
+/** Sends one set write and tracks it. Synchronous refusals are returned as a message. */
+function sendSetWrite(ctx, view, record, send) {
+  let result;
+  try {
+    result = send();
+  } catch (error) {
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: set write refused", error);
+    return errorMessage(error, WORKOUT_ERROR_MESSAGES);
+  }
+  view.writes.set(record.setId, record);
+  reconcileWrites(view);
+  followSetWrite(ctx, view, record, result.write);
+  return null;
+}
+
+/* ---------- Log a new set (and Retry) ---------- */
+
+function logSet(ctx, key) {
+  const view = ctx.workout.view;
+  const session = activeSession(view);
+  if (!session) return;
+  const [occurrenceId, sideToken] = String(key).split(":");
+  const item = session.items[occurrenceId];
+  const side = sideToken === "L" ? Side.LEFT : sideToken === "R" ? Side.RIGHT : null;
+  if (!item || !itemSides(item).includes(side)) return;
+  const pending = openCreate(view, occurrenceId, side);
+  if (pending?.status === "saving") return; // one write per entry at a time
+
+  const form = part(ctx, "live-items").querySelector(`[data-fp-entry="${key}"]`);
+  const entry = {
+    reps: form?.querySelector("[data-fp-entry-field=\"reps\"]")?.value ?? "",
+    weight: form?.querySelector("[data-fp-entry-field=\"weight\"]")?.value ?? ""
+  };
+  view.drafts.set(key, { ...entry });
+  const parsed = parseSetEntry(entry, item.trackingType === TrackingType.WEIGHT_AND_REPS);
+  if (parsed.error) {
+    view.entryErrors.set(key, { field: parsed.field, message: parsed.error });
+    renderWorkout(ctx);
+    return;
+  }
+
+  // A failed write keeps its set number and loggedAt: Retry re-sends the same ID.
+  const setNumber = pending ? pending.setNumber : nextSetNumber(numberingSets(view), occurrenceId, side);
+  const loggedAt = pending ? pending.set.loggedAt : new Date();
+  const set = setFromEntry(item, { setNumber, side, values: parsed.values, loggedAt });
+  const record = {
+    kind: "create", setId: buildSetId(occurrenceId, setNumber, side), occurrenceId, setNumber, side, set, entry,
+    status: "saving", observed: false, acknowledged: false, error: null
+  };
+  const refused = sendSetWrite(ctx, view, record, () => ctx.service.saveSet(session, set));
+  if (refused) view.entryErrors.set(key, { field: null, message: `The set was not saved. ${refused}` });
+  else view.entryErrors.delete(key);
+  renderWorkout(ctx);
+}
+
+/** Drops a failed new set (nothing was saved); its number becomes free again. */
+function discardFailedSet(ctx, key) {
+  const view = ctx.workout.view;
+  if (!view) return;
+  const [occurrenceId, sideToken] = String(key).split(":");
+  const side = sideToken === "L" ? Side.LEFT : sideToken === "R" ? Side.RIGHT : null;
+  const record = openCreate(view, occurrenceId, side);
+  if (record?.status !== "failed") return;
+  view.writes.delete(record.setId);
+  view.drafts.delete(key);
+  view.entryErrors.delete(key);
+  renderWorkout(ctx);
+}
+
+/* ---------- Correct a logged set ---------- */
+
+function setBusy(view, setId) {
+  const record = view.writes.get(setId);
+  return record !== undefined && !record.observed && record.status === "saving";
+}
+
+function openCorrection(ctx, setId) {
+  const view = ctx.workout.view;
+  if (!activeSession(view) || view.editing !== null || setBusy(view, setId)) return;
+  const stored = view.sets.find(set => set.id === setId);
+  if (!stored) return;
+  view.confirmRemove = null;
+  // After a failed correction the corrected values come back, not the stored ones.
+  const failed = view.writes.get(setId);
+  view.editing = {
+    setId,
+    draft: failed?.kind === "correct" && failed.status === "failed"
+      ? { ...failed.entry }
+      : { reps: String(stored.reps), weight: stored.weight === null ? "" : String(stored.weight) },
+    error: null
+  };
+  renderWorkout(ctx);
+  part(ctx, "live-items").querySelector(`[data-fp-focus="edit:${setId}:reps"]`)?.focus();
+}
+
+function closeCorrection(ctx) {
+  const view = ctx.workout.view;
+  if (!view?.editing || setBusy(view, view.editing.setId)) return;
+  const record = view.writes.get(view.editing.setId);
+  if (record?.kind === "correct" && record.status === "failed") view.writes.delete(record.setId);
+  view.editing = null;
+  renderWorkout(ctx);
+}
+
+function saveCorrection(ctx) {
+  const view = ctx.workout.view;
+  const session = activeSession(view);
+  const editing = view?.editing;
+  if (!session || !editing || setBusy(view, editing.setId)) return;
+  const stored = view.sets.find(set => set.id === editing.setId);
+  if (!stored) {
+    editing.error = "This set no longer exists, so it cannot be corrected.";
+    renderWorkout(ctx);
+    return;
+  }
+  const entry = { ...editing.draft };
+  const parsed = parseSetEntry(entry, stored.trackingType === TrackingType.WEIGHT_AND_REPS);
+  if (parsed.error) {
+    editing.error = parsed.error;
+    renderWorkout(ctx);
+    return;
+  }
+  if (parsed.values.reps === stored.reps && parsed.values.weight === stored.weight) {
+    editing.error = "Nothing to save: the values are unchanged.";
+    renderWorkout(ctx);
+    return;
+  }
+  // Same deterministic ID; loggedAt, set number, and side come from the stored set (§6.8).
+  const { id: _id, ...fields } = stored;
+  const set = { ...fields, reps: parsed.values.reps, weight: parsed.values.weight, correctedAt: null };
+  const record = {
+    kind: "correct", setId: stored.id, occurrenceId: stored.occurrenceId, setNumber: stored.setNumber, side: stored.side,
+    set, entry, status: "saving", observed: false, acknowledged: false, error: null
+  };
+  const refused = sendSetWrite(ctx, view, record, () => ctx.service.saveSet(session, set));
+  editing.error = refused ? `The correction was not saved. ${refused}` : null;
+  renderWorkout(ctx);
+}
+
+/* ---------- Remove a logged set ---------- */
+
+function askRemoveSet(ctx, setId) {
+  const view = ctx.workout.view;
+  if (!activeSession(view) || setBusy(view, setId) || !view.sets.some(set => set.id === setId)) return;
+  if (view.editing?.setId === setId) return;
+  view.confirmRemove = setId;
+  renderWorkout(ctx);
+}
+
+/** Cancels a removal confirmation, or dismisses a failed removal (the set was never removed). */
+function keepSet(ctx, setId) {
+  const view = ctx.workout.view;
+  if (!view) return;
+  const record = setId ? view.writes.get(setId) : undefined;
+  if (record?.kind === "delete" && record.status === "failed") view.writes.delete(setId);
+  view.confirmRemove = null;
+  renderWorkout(ctx);
+}
+
+/** Second tap (or Retry after a failure): deleteSet on the set's deterministic ID. */
+function removeSet(ctx, setId) {
+  const view = ctx.workout.view;
+  const session = activeSession(view);
+  if (!session || setBusy(view, setId)) return;
+  const previous = view.writes.get(setId);
+  const retrying = previous?.kind === "delete" && previous.status === "failed";
+  if (view.confirmRemove !== setId && !retrying) return;
+  const stored = view.sets.find(set => set.id === setId);
+  if (!stored) return;
+  view.confirmRemove = null;
+  const target = { occurrenceId: stored.occurrenceId, setNumber: stored.setNumber, side: stored.side };
+  const record = {
+    kind: "delete", setId, ...target, set: null, entry: null,
+    status: "saving", observed: false, acknowledged: false, error: null
+  };
+  const refused = sendSetWrite(ctx, view, record, () => ctx.service.deleteSet(session, target));
+  if (refused) {
+    view.writes.set(setId, { ...record, status: "failed", error: refused });
+  }
+  renderWorkout(ctx);
+}
+
+/* ---------- Typed values ---------- */
+
+/** Keeps typed values in the view state and drops the prefilled marking of the edited field. */
+function trackEntryInput(ctx, target) {
+  const view = ctx.workout?.view;
+  if (!view || !target?.dataset) return;
+  const entryField = target.dataset.fpEntryField;
+  const editField = target.dataset.fpEditField;
+  if (entryField) {
+    const form = target.closest("[data-fp-entry]");
+    if (!form) return;
+    const key = form.dataset.fpEntry;
+    view.drafts.set(key, { ...(view.drafts.get(key) ?? {}), [entryField]: target.value });
+    target.classList.remove("fp-prefilled");
+    const note = form.querySelector("[data-fp-prefill-note]");
+    if (note && form.querySelectorAll(".fp-prefilled").length === 0) show(note, false);
+  } else if (editField && view.editing) {
+    view.editing.draft[editField] = target.value;
+  }
+}
+
+/** Remembers which control in `container` has focus, so a re-render can restore it. */
+function focusKeyIn(container) {
+  const active = document.activeElement;
+  return active && container.contains(active) ? active.dataset?.fpFocus ?? null : null;
+}
+
+function restoreFocus(container, key) {
+  if (key) container.querySelector(`[data-fp-focus="${key}"]`)?.focus();
+}
+
+/* ---------- Rendering ---------- */
+
+function liveButton(className, text, action, attributes = {}) {
+  const button = element("button", className, text);
+  button.type = "button";
+  if (action) button.dataset.fpAction = action;
+  for (const [name, value] of Object.entries(attributes)) button.setAttribute(name, value);
+  return button;
+}
+
+/** A numeric field. Reps use the numeric keypad; weight the decimal keypad (kg only). */
+function numberField(label, field, value, { placeholder, decimal, prefilled, focus, kind }) {
+  const wrapper = element("label", "fp-entry-field");
+  const input = element("input", prefilled ? "fp-prefilled" : "");
+  input.type = "text";
+  input.setAttribute("inputmode", decimal ? "decimal" : "numeric");
+  if (!decimal) input.setAttribute("pattern", "[0-9]*");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("placeholder", placeholder);
+  input.dataset[kind] = field;
+  input.dataset.fpFocus = focus;
+  input.value = value;
+  wrapper.append(element("span", "fp-entry-label", label), input);
+  return { wrapper, input };
+}
+
+function repsPlaceholder(item) {
+  if (item.source !== ItemSource.PRESCRIBED) return "reps";
+  return item.repMin === item.repMax ? `${item.repMin}` : `${item.repMin}–${item.repMax}`;
+}
+
+function weightPlaceholder(item) {
+  return item.source === ItemSource.PRESCRIBED && item.targetWeight !== null ? `${item.targetWeight}` : "kg";
+}
+
+/** The entry for one side of an item: next set number, prefilled or typed values, write state. */
+function entryForm(view, item, side) {
+  const key = entryKey(item.occurrenceId, side);
+  const weighted = item.trackingType === TrackingType.WEIGHT_AND_REPS;
+  const record = openCreate(view, item.occurrenceId, side);
+  const saving = record?.status === "saving";
+  const failed = record?.status === "failed";
+  const setNumber = record ? record.setNumber : nextSetNumber(numberingSets(view), item.occurrenceId, side);
+  const label = side ? `${SIDE_LABELS[side]} · set ${setNumber}` : `Set ${setNumber}`;
+
+  const form = element("form", "fp-set-entry");
+  form.dataset.fpSetForm = "";
+  form.dataset.fpEntry = key;
+  form.setAttribute("aria-label", `${item.exerciseName}: log ${label.toLowerCase()}`);
+  form.append(element("p", "fp-entry-title", label));
+
+  // Values: the in-flight write's, else typed values, else the latest set on this side (prefill).
+  const draft = saving ? record.entry : view.drafts.get(key) ?? {};
+  const latest = latestSetFor(view.sets, item.exerciseId, side);
+  const prefill = {
+    reps: latest ? String(latest.reps) : "",
+    weight: latest && latest.weight !== null ? String(latest.weight) : ""
+  };
+  const valueOf = field => (draft[field] !== undefined ? { value: draft[field], prefilled: false }
+    : { value: prefill[field], prefilled: prefill[field] !== "" });
+
+  const fields = element("div", "fp-entry-fields");
+  const reps = valueOf("reps");
+  const repsField = numberField("Reps", "reps", reps.value, {
+    placeholder: repsPlaceholder(item), decimal: false, prefilled: reps.prefilled, focus: `${key}:reps`, kind: "fpEntryField"
+  });
+  fields.append(repsField.wrapper);
+  const inputs = [repsField.input];
+  let anyPrefilled = reps.prefilled;
+  if (weighted) {
+    const weight = valueOf("weight");
+    const weightField = numberField("Weight (kg)", "weight", weight.value, {
+      placeholder: weightPlaceholder(item), decimal: true, prefilled: weight.prefilled, focus: `${key}:weight`, kind: "fpEntryField"
+    });
+    fields.append(weightField.wrapper);
+    inputs.push(weightField.input);
+    anyPrefilled = anyPrefilled || weight.prefilled;
+  }
+  const error = view.entryErrors.get(key);
+  for (const input of inputs) {
+    input.disabled = saving;
+    if (error?.field === input.dataset.fpEntryField) input.setAttribute("aria-invalid", "true");
+  }
+
+  const submit = element("button", "btn-primary", saving ? `Saving set ${setNumber}…` : failed ? `Retry set ${setNumber}` : `Log set ${setNumber}`);
+  submit.type = "submit";
+  submit.disabled = saving;
+  submit.dataset.fpFocus = `${key}:submit`;
+  fields.append(submit);
+  if (failed) {
+    fields.append(liveButton("btn-secondary", "Discard", "discard-set", { "data-fp-entry": key, "data-fp-focus": `${key}:discard` }));
+  }
+  form.append(fields);
+
+  if (anyPrefilled && !saving) {
+    const note = element("p", "text-muted fp-prefill-note", "Prefilled from your last set on this exercise. Check before logging.");
+    note.dataset.fpPrefillNote = "";
+    form.append(note);
+  }
+  const status = element("p", "fp-entry-status", "");
+  status.dataset.fpEntryStatus = "";
+  status.setAttribute("role", "status");
+  if (saving) status.textContent = "Saving…";
+  else if (failed) {
+    status.textContent = `Set ${setNumber} was not saved. ${record.error} Your values are kept; Retry sends the same set again.`;
+    status.classList.add("fp-form-error");
+  } else if (error) {
+    status.textContent = error.message;
+    status.classList.add("fp-form-error");
+  }
+  if (status.textContent !== "") form.append(status);
+  return form;
+}
+
+/** Write state of a stored set, from the tracked write and the snapshot metadata only. */
+function setState(view, set) {
+  const record = view.writes.get(set.id);
+  if (record && !record.observed) {
+    if (record.kind === "delete") {
+      return record.status === "failed"
+        ? { text: `Not removed. ${record.error}`, kind: "failed" }
+        : { text: "Removing…", kind: "saving" };
+    }
+    if (record.kind === "correct") {
+      return record.status === "failed"
+        ? { text: `Correction not saved. ${record.error}`, kind: "failed" }
+        : { text: "Saving correction…", kind: "saving" };
+    }
+  }
+  if (view.pendingIds.has(set.id)) return { text: "Saved on this device, syncing…", kind: "pending" };
+  return { text: "Saved", kind: "saved" };
+}
+
+function setRow(view, item, set, editable) {
+  const state = setState(view, set);
+  const row = element("li", `fp-live-set fp-live-set-${state.kind}`);
+  row.dataset.fpSetId = set.id;
+  const text = element("span", "fp-live-set-text", `Set ${set.setNumber} · ${describeSet(set)}`);
+  text.dataset.fpSetText = "";
+  const stateNode = element("span", "fp-live-set-state", state.text);
+  stateNode.dataset.fpSetState = state.kind;
+  row.append(text, stateNode);
+  if (!editable) return row;
+
+  const editing = view.editing?.setId === set.id;
+  const busy = state.kind === "saving";
+  const label = `set ${set.setNumber}${set.side ? ` (${SIDE_LABELS[set.side].toLowerCase()})` : ""} of ${item.exerciseName}`;
+  if (editing) {
+    row.append(correctionForm(view, set, label, busy));
+    return row;
+  }
+  const actions = element("div", "fp-live-set-actions");
+  const record = view.writes.get(set.id);
+  if (record?.kind === "delete" && record.status === "failed" && !record.observed) {
+    actions.append(
+      liveButton("btn-secondary btn-sm", "Retry remove", "confirm-remove",
+        { "data-fp-id": set.id, "aria-label": `Retry removing ${label}`, "data-fp-focus": `${set.id}:retry-remove` }),
+      liveButton("btn-secondary btn-sm", "Keep set", "keep-set",
+        { "data-fp-id": set.id, "aria-label": `Keep ${label}`, "data-fp-focus": `${set.id}:keep` })
+    );
+  } else if (view.confirmRemove === set.id) {
+    actions.append(
+      liveButton("btn-primary btn-sm", "Remove set", "confirm-remove",
+        { "data-fp-id": set.id, "aria-label": `Confirm removing ${label}`, "data-fp-focus": `${set.id}:confirm` }),
+      liveButton("btn-secondary btn-sm", "Keep", "keep-set", { "data-fp-focus": `${set.id}:keep` })
+    );
+  } else {
+    const edit = liveButton("btn-secondary btn-sm", "Edit", "edit-set",
+      { "data-fp-id": set.id, "aria-label": `Correct ${label}`, "data-fp-focus": `${set.id}:edit` });
+    const remove = liveButton("btn-secondary btn-sm", "Remove", "remove-set",
+      { "data-fp-id": set.id, "aria-label": `Remove ${label}`, "data-fp-focus": `${set.id}:remove` });
+    edit.disabled = busy || view.editing !== null;
+    remove.disabled = busy;
+    actions.append(edit, remove);
+  }
+  row.append(actions);
+  return row;
+}
+
+function correctionForm(view, set, label, busy) {
+  const editing = view.editing;
+  const form = element("form", "fp-set-entry fp-set-correction");
+  form.dataset.fpEditForm = "";
+  form.setAttribute("aria-label", `Correct ${label}`);
+  const fields = element("div", "fp-entry-fields");
+  const reps = numberField("Reps", "reps", editing.draft.reps ?? "", {
+    placeholder: "reps", decimal: false, prefilled: false, focus: `edit:${set.id}:reps`, kind: "fpEditField"
+  });
+  reps.input.disabled = busy;
+  fields.append(reps.wrapper);
+  if (set.trackingType === TrackingType.WEIGHT_AND_REPS) {
+    const weight = numberField("Weight (kg)", "weight", editing.draft.weight ?? "", {
+      placeholder: "kg", decimal: true, prefilled: false, focus: `edit:${set.id}:weight`, kind: "fpEditField"
+    });
+    weight.input.disabled = busy;
+    fields.append(weight.wrapper);
+  }
+  const record = view.writes.get(set.id);
+  const failed = record?.kind === "correct" && record.status === "failed" && !record.observed;
+  const save = element("button", "btn-primary btn-sm", busy ? "Saving…" : failed ? "Retry correction" : "Save correction");
+  save.type = "submit";
+  save.disabled = busy;
+  save.dataset.fpFocus = `edit:${set.id}:save`;
+  const cancel = liveButton("btn-secondary btn-sm", "Cancel", "cancel-edit", { "data-fp-focus": `edit:${set.id}:cancel` });
+  cancel.disabled = busy;
+  fields.append(save, cancel);
+  form.append(fields);
+  const message = editing.error ?? (failed ? `The correction was not saved. ${record.error} Your values are kept.` : null);
+  if (message) {
+    const error = element("p", "fp-form-error", message);
+    error.dataset.fpEditError = "";
+    error.setAttribute("role", "alert");
+    form.append(error);
+  }
+  return form;
+}
+
+/* ---------- Add an exercise (§6.7, O6, R3) ---------- */
+
+async function openAddExercise(ctx) {
+  const view = ctx.workout.view;
+  if (!activeSession(view) || view.adding !== null) return;
+  const adding = { loading: true, saving: false, error: null, exercises: [], pending: null };
+  view.adding = adding;
+  renderWorkout(ctx);
+  let result;
+  try {
+    result = await ctx.service.listExercises();
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    console.error("Fitness Planner: loading exercises to add failed", error);
+    if (view.adding !== adding) return;
+    adding.loading = false;
+    adding.error = `Exercises could not be loaded. ${errorMessage(error)}`;
+    renderWorkout(ctx);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  if (view.adding !== adding) return;
+  adding.loading = false;
+  adding.exercises = result.docs.filter(exercise => !exercise.isArchived).sort((a, b) => a.name.localeCompare(b.name));
+  renderWorkout(ctx);
+  part(ctx, "add-exercise").focus();
+}
+
+function closeAddExercise(ctx) {
+  const view = ctx.workout.view;
+  if (!view?.adding || view.adding.saving) return;
+  view.adding = null;
+  renderWorkout(ctx);
+}
+
+/**
+ * Re-reads the chosen exercise, builds the ADDED item with the engine
+ * (archived and incompatible definitions refused), then addWorkoutItem() once.
+ * A Retry after a rejected write reuses the same occurrenceId.
+ */
+async function addExercise(ctx) {
+  const view = ctx.workout.view;
+  const adding = view?.adding;
+  if (!activeSession(view) || !adding || adding.loading || adding.saving) return;
+  const exerciseId = part(ctx, "add-exercise").value;
+  if (!adding.exercises.some(exercise => exercise.id === exerciseId)) {
+    adding.error = "Choose an active exercise.";
+    renderWorkout(ctx);
+    return;
+  }
+  adding.saving = true;
+  adding.error = null;
+  renderWorkout(ctx);
+  const refuse = message => {
+    adding.saving = false;
+    adding.error = message;
+    renderWorkout(ctx);
+  };
+
+  let exercise;
+  try {
+    exercise = await ctx.service.getExercise(exerciseId);
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    console.error("Fitness Planner: reading exercise to add failed", error);
+    if (view.adding === adding) refuse(`The exercise was not added. ${errorMessage(error)}`);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  if (view.adding !== adding) return;
+  if (exercise === null) { refuse("The exercise was not added. It no longer exists."); return; }
+  if (exercise.invalid === true) { refuse(`The exercise was not added. It could not be read (${exercise.reason}).`); return; }
+  if (exercise.isArchived) { refuse(`The exercise was not added. "${exercise.name}" is archived.`); return; }
+  const session = activeSession(view);
+  if (!session) { refuse("The exercise was not added. The workout is no longer in progress."); return; }
+
+  const retryId = adding.pending?.exerciseId === exercise.id && !Object.hasOwn(session.items, adding.pending.occurrenceId)
+    ? adding.pending.occurrenceId : null;
+  let item;
+  let result;
+  try {
+    item = buildAddedItem(exercise, session.items, retryId ? reuseOnce(retryId) : randomLocalId);
+    result = ctx.service.addWorkoutItem(session, item);
+  } catch (error) {
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: adding exercise refused", error);
+    refuse(`The exercise was not added. ${errorMessage(error, WORKOUT_ERROR_MESSAGES)}`);
+    return;
+  }
+  adding.pending = { exerciseId: exercise.id, occurrenceId: item.occurrenceId, name: exercise.name, observed: false };
+  const pending = adding.pending;
+  reconcileAdd(ctx, view);
+  renderWorkout(ctx);
+
+  result.write.then(() => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    if (pending.observed && ctx.workout.view === view) setWorkoutNotice(ctx, "info", `${pending.name} added to this workout.`);
+  }, error => {
+    console.error("Fitness Planner: adding exercise failed", error);
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    const message = `${pending.name} was not added. ${errorMessage(error, WORKOUT_ERROR_MESSAGES)}`;
+    if (view.adding?.pending === pending) {
+      view.adding.saving = false;
+      view.adding.error = `${message} Retry adds it with the same entry.`;
+      renderWorkout(ctx);
+    } else {
+      setWorkoutNotice(ctx, "error", message);
+    }
+  });
+}
+
+/** First call returns `id`, later calls a random ID (buildAddedItem regenerates only on collision). */
+function reuseOnce(id) {
+  let used = false;
+  return () => {
+    if (used) return randomLocalId();
+    used = true;
+    return id;
+  };
+}
+
+/** Closes the add form once the session snapshot contains the added item. */
+function reconcileAdd(ctx, view) {
+  const pending = view.adding?.pending;
+  const session = view.session;
+  if (!pending || pending.observed || !view.adding.saving || !session || session.invalid === true) return;
+  if (!Object.hasOwn(session.items, pending.occurrenceId)) return;
+  pending.observed = true;
+  view.adding = null;
+  ctx.workout.notice = { kind: "info", text: `${pending.name} added to this workout. Saved on this device, syncing…` };
+}
+
+function renderAddExercise(ctx, view, editable) {
+  const adding = editable ? view.adding : null;
+  show(part(ctx, "live-add"), editable);
+  show(part(ctx, "add-open"), editable && adding === null);
+  show(part(ctx, "add-form"), adding !== null);
+  show(part(ctx, "add-loading"), adding?.loading === true);
+  const select = part(ctx, "add-exercise");
+  if (adding && !adding.loading) {
+    const previous = select.value;
+    select.replaceChildren(...adding.exercises.map(exercise => {
+      const option = element("option", "", exercise.name);
+      option.value = exercise.id;
+      return option;
+    }));
+    if (adding.exercises.some(exercise => exercise.id === previous)) select.value = previous;
+  }
+  show(select, adding !== null && !adding.loading && adding.exercises.length > 0);
+  show(part(ctx, "add-empty"), adding !== null && !adding.loading && adding.exercises.length === 0 && adding.error === null);
+  part(ctx, "add-error").textContent = adding?.error ?? "";
+  show(part(ctx, "add-error"), Boolean(adding?.error));
+  part(ctx, "add-submit").disabled = !adding || adding.loading || adding.saving || adding.exercises.length === 0;
+  part(ctx, "add-submit").textContent = adding?.saving ? "Adding…" : "Add exercise";
+  part(ctx, "add-cancel").disabled = Boolean(adding?.saving);
 }

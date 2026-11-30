@@ -56,8 +56,8 @@ describe("engine purity (§4.2)", () => {
       "validateProfile", "validateExercise", "validateRoutine", "validateSnapshotItems", "validateWeeklyTemplate",
       "validatePlannedSession", "validatePerformanceSummary", "validateWorkoutSession", "validateSet", "checkDocument",
       "canTransition", "transition", "completeWorkoutSession",
-      "buildSnapshotItems", "planTemplateApplication",
-      "buildPerformanceSummary", "listCompletedExerciseIds",
+      "buildSnapshotItems", "buildAddedItem", "planTemplateApplication",
+      "buildPerformanceSummary", "listCompletedExerciseIds", "countUnfinishedSets",
       "isComparable", "findPreviousPerformance", "buildTrendSeries", "computePersonalBests",
       "escapeHtml"
     ];

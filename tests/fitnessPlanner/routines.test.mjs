@@ -11,6 +11,37 @@ import {
 } from "./module-harness.mjs";
 import { isValidLocalId, validateRoutine } from "../../public/modules/fitnessPlanner/fitnessPlanner.engine.js";
 
+/* ---------- Delete-call guard (Task 7B) ----------
+ * The controller's only permitted delete is removing a logged set through the
+ * service (design §6.8), at exactly one call site. Every delete-like call is
+ * collected with its receiver chain, so `ctx.service.deleteSet(` is approved
+ * but `deleteSet(` through an alias, another receiver, another service delete,
+ * a Firestore delete, or a literal-key `.delete("…")` is not.
+ */
+const APPROVED_DELETE_CALL = "ctx.service.deleteSet(";
+
+function deleteCalls(js) {
+  return [...js.matchAll(/[\w$.]*delete[A-Z]\w*\(|\.delete\(\s*["'`]/g)].map(match => match[0]);
+}
+
+function assertOnlyApprovedDeletes(js) {
+  const calls = deleteCalls(js);
+  assert.deepEqual(calls.filter(call => call !== APPROVED_DELETE_CALL), [], "no delete operations other than the approved set removal");
+  assert.equal(calls.length, 1, `exactly one ${APPROVED_DELETE_CALL} call site`);
+}
+
+/** Unapproved deletions the guard must reject when added to the controller source. */
+const UNAPPROVED_DELETES = Object.freeze([
+  "ctx.service.deleteExercise(id);",
+  "ctx.service.deleteRoutine(id);",
+  "ctx.service.deleteWorkoutSession(id);",
+  "deleteDoc(ref);",
+  "ctx.service.deleteSet(session, target);",
+  "const { deleteSet } = ctx.service; deleteSet(session, target);",
+  "service.deleteSet(session, target);",
+  "store.delete(\"exercise-id\");"
+]);
+
 const controller = await import(new URL("fitnessPlanner.js", MODULE_DIR));
 
 /* ---------- Helpers ---------- */
@@ -894,6 +925,21 @@ describe("routines: safety", () => {
     assert.match(js, /createLocalId\(randomId\)/);
     assert.doesNotMatch(js, /occurrenceId: (index|i)\b|occurrenceId: `/, "no index-based IDs");
     assert.doesNotMatch(js, /\b(setDoc|updateDoc|deleteDoc|getDocs?|collection|writeBatch)\(/);
-    assert.doesNotMatch(js, /delete[A-Z]\w*\(|\.delete\(\s*["'`]/);
+    assertOnlyApprovedDeletes(js);
+  });
+
+  it("the delete guard allows only the approved set removal and rejects any other deletion", async () => {
+    const js = await readFile(new URL("fitnessPlanner.js", MODULE_DIR), "utf8");
+    assert.deepEqual(deleteCalls(js), [APPROVED_DELETE_CALL]);
+    assert.doesNotThrow(() => assertOnlyApprovedDeletes(js));
+    for (const extra of UNAPPROVED_DELETES) {
+      assert.throws(() => assertOnlyApprovedDeletes(`${js}\n${extra}\n`), assert.AssertionError, extra);
+    }
+    assert.throws(() => assertOnlyApprovedDeletes(js.replace(APPROVED_DELETE_CALL, "ctx.service.deleteAll(")),
+      assert.AssertionError, "a renamed delete is not approved");
+    assert.throws(() => assertOnlyApprovedDeletes(js.replace(APPROVED_DELETE_CALL, "ctx.service.saveSet(")),
+      assert.AssertionError, "the approved call site must exist exactly once");
+    assert.match("deleteDoc(ref);", /\b(setDoc|updateDoc|deleteDoc|getDocs?|collection|writeBatch)\(/,
+      "direct Firestore deletion is also caught by the Firestore-call check");
   });
 });

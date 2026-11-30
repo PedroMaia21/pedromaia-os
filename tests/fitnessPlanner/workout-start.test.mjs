@@ -472,7 +472,7 @@ describe("workout: live view", () => {
     return { svc, root };
   }
 
-  it("subscribes to the workout and its sets once each, and renders logged sets read-only", async () => {
+  it("subscribes to the workout and its sets once each, and renders logged sets in order", async () => {
     const { svc, root } = await resumed({
       sets: { [WID]: [workoutSet({ setNumber: 2, reps: 8 }), workoutSet()] }
     });
@@ -480,10 +480,11 @@ describe("workout: live view", () => {
     assert.deepEqual(svc.listening("sets").map(s => s.id), [WID]);
     const [item] = liveItems(root);
     assert.equal(q(item, "[data-fp-set-count]").textContent, "2 sets logged");
-    assert.deepEqual(item.querySelectorAll("[data-fp-set-id]").map(li => li.textContent),
+    assert.deepEqual(item.querySelectorAll("[data-fp-set-text]").map(node => node.textContent),
       ["Set 1 · 10 reps × 60 kg", "Set 2 · 8 reps × 60 kg"]);
-    assert.deepEqual(liveActions(root), ["close-workout", "reload-workout"], "no logging, add, complete, or abandon controls");
-    assert.equal(root.querySelectorAll("[data-fp-live] input").length, 0);
+    assert.deepEqual(item.querySelectorAll("[data-fp-set-state]").map(node => node.textContent), ["Saved", "Saved"]);
+    // Task 7B adds logging, correction, removal, and adding exercises; completion and abandon are Task 7C.
+    for (const name of liveActions(root)) assert.doesNotMatch(name, /complete|abandon|finish/, name);
   });
 
   it("shows pending and cache-only states without claiming they are confirmed", async () => {
@@ -493,7 +494,7 @@ describe("workout: live view", () => {
     svc.emitSets(WID, { pendingIds: new Set(["occaaaaaaaa1_1_B"]) });
     await settle();
     assert.equal(hook(root, "live-sync").textContent, "Saved on this device, syncing…");
-    assert.match(q(root, "[data-fp-set-id=\"occaaaaaaaa1_1_B\"]").textContent, /saved on this device, syncing…$/);
+    assert.equal(q(root, "[data-fp-set-id=\"occaaaaaaaa1_1_B\"] [data-fp-set-state]").textContent, "Saved on this device, syncing…");
 
     svc.emitSets(WID, {});
     svc.emitWorkout(WID, { fromCache: true });

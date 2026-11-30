@@ -64,6 +64,23 @@
         <p class="text-muted hidden" data-fp-live-sync role="status"></p>
         <ol class="fp-live-items" data-fp-live-items aria-label="Exercises"></ol>
         <p class="text-muted hidden" data-fp-live-empty>No exercises in this workout.</p>
+
+        <div class="fp-live-add hidden" data-fp-live-add>
+          <button type="button" class="btn-secondary" data-fp-action="open-add-exercise" data-fp-add-open>Add exercise</button>
+          <form class="fp-form card hidden" data-fp-add-form aria-labelledby="fp-add-title">
+            <h4 id="fp-add-title">Add an exercise to this workout</h4>
+            <p class="text-muted hidden" data-fp-add-loading>Loading exercises…</p>
+            <label for="fp-add-exercise">Exercise</label>
+            <select id="fp-add-exercise" data-fp-add-exercise></select>
+            <p class="text-muted hidden" data-fp-add-empty>No active exercises to add. Add one in the exercise library first.</p>
+            <p class="text-muted">It is added to this workout only, without targets. The routine and the planned session are not changed. Archived exercises cannot be added.</p>
+            <p class="fp-form-error hidden" data-fp-add-error role="alert"></p>
+            <div class="fp-actions">
+              <button type="submit" class="btn-primary" data-fp-add-submit>Add exercise</button>
+              <button type="button" class="btn-secondary" data-fp-action="close-add-exercise" data-fp-add-cancel>Back</button>
+            </div>
+          </form>
+        </div>
         <div class="fp-invalid hidden" data-fp-live-invalid role="alert">
           <p data-fp-live-invalid-summary></p>
           <ul data-fp-live-invalid-list></ul>
