@@ -15,6 +15,64 @@
 
   <div class="fp-main hidden" data-fp-main>
 
+    <section class="fp-workout section" aria-labelledby="fp-workout-heading">
+      <div class="section-header">
+        <h3 id="fp-workout-heading">Workout</h3>
+      </div>
+
+      <div data-fp-workout-start>
+        <p class="fp-section-intro text-muted">Start a planned session from the week plan below, or start an unplanned workout.</p>
+        <button type="button" class="btn-primary" data-fp-action="open-unplanned">Start unplanned workout</button>
+      </div>
+
+      <div class="fp-notice hidden" data-fp-workout-notice role="status" aria-live="polite">
+        <p data-fp-workout-notice-text></p>
+      </div>
+
+      <form class="fp-form card hidden" data-fp-unplanned-form aria-labelledby="fp-unplanned-title">
+        <h4 id="fp-unplanned-title">Start an unplanned workout</h4>
+        <p class="text-muted hidden" data-fp-unplanned-reading>Checking for workouts in progress…</p>
+        <label for="fp-unplanned-routine">Start from</label>
+        <select id="fp-unplanned-routine" data-fp-unplanned-routine></select>
+        <p class="text-muted">A routine gives the workout a copy of its current exercises and targets. An empty workout starts with no exercises. Archived routines cannot be used. No planned session is created.</p>
+        <div class="fp-blocking hidden" data-fp-unplanned-blocking role="alert">
+          <p>Another workout is in progress. Open it to continue; an unplanned workout cannot be started meanwhile.</p>
+          <ul class="fp-blocking-list" data-fp-unplanned-blocking-list></ul>
+        </div>
+        <p class="text-muted hidden" data-fp-unplanned-unreadable></p>
+        <p class="fp-form-error hidden" data-fp-unplanned-error role="alert"></p>
+        <div class="fp-actions">
+          <button type="submit" class="btn-primary" data-fp-unplanned-submit>Start workout</button>
+          <button type="button" class="btn-secondary" data-fp-action="close-unplanned" data-fp-unplanned-back>Back</button>
+        </div>
+      </form>
+
+      <div class="fp-live hidden" data-fp-live aria-labelledby="fp-live-title">
+        <div class="fp-live-header">
+          <h4 id="fp-live-title" data-fp-live-title tabindex="-1">Workout</h4>
+          <button type="button" class="btn-secondary" data-fp-action="close-workout">Back to plan</button>
+        </div>
+        <p class="fp-session-meta text-muted" data-fp-live-meta></p>
+        <p class="text-muted fp-live-hint">Leaving this view does not end or change the workout.</p>
+        <p class="fp-live-warning hidden" data-fp-live-warning role="alert"></p>
+        <p class="text-muted hidden" data-fp-live-loading>Loading workout…</p>
+        <div class="fp-library-error hidden" data-fp-live-problem role="alert">
+          <p data-fp-live-problem-text></p>
+          <button type="button" class="btn-secondary hidden" data-fp-action="reload-workout" data-fp-live-retry>Retry</button>
+        </div>
+        <p class="text-muted hidden" data-fp-live-state></p>
+        <p class="text-muted hidden" data-fp-live-sync role="status"></p>
+        <ol class="fp-live-items" data-fp-live-items aria-label="Exercises"></ol>
+        <p class="text-muted hidden" data-fp-live-empty>No exercises in this workout.</p>
+        <div class="fp-invalid hidden" data-fp-live-invalid role="alert">
+          <p data-fp-live-invalid-summary></p>
+          <ul data-fp-live-invalid-list></ul>
+        </div>
+      </div>
+    </section>
+
+    <div class="fp-planning" data-fp-planning>
+
     <section class="fp-library section" aria-labelledby="fp-library-heading">
       <div class="section-header">
         <h3 id="fp-library-heading">Exercise library</h3>
@@ -269,6 +327,8 @@
         </div>
       </div>
     </section>
+
+    </div><!-- /data-fp-planning: hidden while a workout is open -->
 
   </div>
 

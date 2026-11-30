@@ -447,3 +447,120 @@
 .fp .fp-session-sync {
     font-size: 0.85rem;
 }
+
+/* --- Workouts: start and live view (Task 7A) --- */
+
+.fp .fp-planning > .section:last-child {
+    margin-bottom: 0;
+}
+
+.fp .fp-workout h3,
+.fp .fp-live h4 {
+    margin: 0;
+}
+
+.fp .fp-workout .fp-form {
+    margin-bottom: var(--space);
+}
+
+.fp .fp-blocking {
+    margin: 0 0 12px 0;
+    color: var(--color-warning);
+}
+
+.fp .fp-blocking p {
+    margin: 0 0 8px 0;
+}
+
+.fp .fp-blocking-list,
+.fp .fp-live-items,
+.fp .fp-live-sets {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.fp .fp-blocking-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 0;
+    color: var(--text-main);
+    overflow-wrap: anywhere;
+}
+
+.fp .fp-live-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+.fp .fp-live-header h4 {
+    font-size: 1.15rem;
+    overflow-wrap: anywhere;
+}
+
+/* Large touch target for the one control used mid-workout. */
+.fp .fp-live-header .btn-secondary {
+    min-height: 44px;
+}
+
+.fp .fp-live > p {
+    margin: 0 0 8px 0;
+}
+
+.fp .fp-live-hint {
+    font-size: 0.85rem;
+}
+
+.fp .fp-live-warning {
+    color: var(--color-warning);
+}
+
+.fp .fp-live-items {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: var(--space);
+}
+
+.fp .fp-live-item {
+    padding: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--radius);
+    min-width: 0;
+}
+
+.fp .fp-live-item-name {
+    font-weight: 600;
+    font-size: 1.05rem;
+    overflow-wrap: anywhere;
+}
+
+.fp .fp-live-item p {
+    margin: 4px 0 0 0;
+    overflow-wrap: anywhere;
+}
+
+.fp .fp-live-targets {
+    font-size: 1rem;
+}
+
+.fp .fp-live-sets {
+    margin-top: 8px;
+}
+
+.fp .fp-live-set {
+    padding: 4px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    font-variant-numeric: tabular-nums;
+}
+
+.fp .fp-live-set-pending {
+    color: var(--text-muted);
+}

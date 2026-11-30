@@ -11,7 +11,7 @@ import { getCurrentUser } from "../../js/auth.js";
 import { createFitnessService, classifyError, ErrorCategory } from "./fitnessPlanner.service.js";
 import {
   SCHEMA_VERSION, TrackingType, Laterality, ValidationError, createLocalId,
-  PlannedSessionStatus, PlannedSessionOrigin, TemplateSkipReason,
+  PlannedSessionStatus, PlannedSessionOrigin, TemplateSkipReason, WorkoutStatus, WorkoutOrigin, ItemSource, Side,
   todayLocal, addDays, weekStartOf, weekDates, isoWeekday, parseLocalDate, compareLocalDates,
   isValidLocalDate, buildSnapshotItems
 } from "./fitnessPlanner.engine.js";
@@ -87,6 +87,7 @@ export async function init() {
   ctx.routines = createRoutineState();
   ctx.template = createTemplateState();
   ctx.week = createWeekState(todayLocal(new Date()));
+  ctx.workout = createWorkoutState();
   current = ctx;
 
   bindEvents(ctx);
@@ -98,7 +99,7 @@ export async function init() {
     return;
   }
   if (!hasParts(ctx, LIBRARY_PARTS) || !hasParts(ctx, ROUTINE_PARTS) || !hasParts(ctx, TEMPLATE_PARTS) ||
-      !hasParts(ctx, WEEK_PARTS) || !hasFormFields(ctx)) {
+      !hasParts(ctx, WEEK_PARTS) || !hasParts(ctx, WORKOUT_PARTS) || !hasFormFields(ctx)) {
     console.error("Fitness Planner: module markup is out of date; reload the page.");
     renderError(ctx, OUTDATED_MARKUP_MESSAGE);
     return;
@@ -120,6 +121,7 @@ export async function init() {
 
     ctx.service = createFitnessService({ db, uid });
     renderReady(ctx);
+    renderWorkout(ctx);
   } catch (error) {
     console.error("Fitness Planner: initialization failed", error);
     if (ctx.alive()) renderError(ctx, "The Fitness Planner could not be loaded.");
@@ -171,7 +173,14 @@ const actions = Object.freeze({
   "confirm-session-action": ctx => confirmSessionAction(ctx),
   "close-session-action": ctx => closeSessionAction(ctx),
   "add-manual": (ctx, target) => openManual(ctx, target.dataset.fpDate),
-  "close-manual": ctx => closeManual(ctx)
+  "close-manual": ctx => closeManual(ctx),
+  "start-session": (ctx, target) => startPlanned(ctx, target.dataset.fpId, "start"),
+  "resume-session": (ctx, target) => startPlanned(ctx, target.dataset.fpId, "resume"),
+  "open-unplanned": ctx => openUnplanned(ctx),
+  "close-unplanned": ctx => closeUnplanned(ctx),
+  "open-workout": (ctx, target) => openBlockingWorkout(ctx, target.dataset.fpId),
+  "close-workout": ctx => closeWorkout(ctx),
+  "reload-workout": ctx => reloadWorkout(ctx)
 });
 
 function bindEvents(ctx) {
@@ -191,6 +200,7 @@ function bindEvents(ctx) {
     else if (event.target.closest?.("[data-fp-template-form]")) saveTemplateForm(ctx);
     else if (event.target.closest?.("[data-fp-move-form]")) saveMove(ctx);
     else if (event.target.closest?.("[data-fp-manual-form]")) saveManual(ctx);
+    else if (event.target.closest?.("[data-fp-unplanned-form]")) startUnplanned(ctx);
   }, { signal: ctx.abort.signal });
 }
 
@@ -229,6 +239,13 @@ const WEEK_PARTS = Object.freeze([
   "session-confirm-title", "session-confirm-text", "session-confirm-error", "session-confirm-button",
   "session-confirm-cancel", "manual-form", "manual-date", "manual-routine", "manual-empty", "manual-error",
   "manual-submit"
+]);
+const WORKOUT_PARTS = Object.freeze([
+  "planning", "workout-start", "workout-notice", "workout-notice-text", "unplanned-form", "unplanned-reading",
+  "unplanned-routine", "unplanned-blocking", "unplanned-blocking-list", "unplanned-unreadable", "unplanned-error",
+  "unplanned-submit", "unplanned-back", "live", "live-title", "live-meta", "live-warning", "live-loading",
+  "live-problem", "live-problem-text", "live-retry", "live-state", "live-sync", "live-items", "live-empty",
+  "live-invalid", "live-invalid-summary", "live-invalid-list"
 ]);
 const OUTDATED_MARKUP_MESSAGE =
   "This page has an outdated copy of the Fitness Planner. Reload the page. If this keeps happening, clear the browser's cached files.";
@@ -1802,8 +1819,8 @@ function followTemplateWrite(ctx, write, reopen) {
    from listPlannedSessions(weekStart, weekStart + 6) and are sorted per day by
    routine name, then ID. "Moved" and "Missed" are derived for display only and
    never stored; the past never changes a status. Only PLANNED sessions have
-   actions (move, skip, cancel, refresh: Task 6B); every other status is
-   read-only, and there is no Start control (Task 7).
+   actions (start, move, skip, cancel, refresh: Tasks 6B and 7A); STARTED
+   sessions offer Resume (Task 7A); every other status is read-only.
 ================================ */
 
 const STATUS_LABELS = Object.freeze({
@@ -1839,13 +1856,14 @@ function createWeekState(today) {
     reading: false,  // a fresh read for a session action or the manual form is in flight (Task 6B)
     action: null,    // { kind: "move" | "skip" | "cancel" | "refresh", session, routine?, items?, error }
     manual: null,    // { saving, error } while the manual-session form is open
+    starting: false, // a planned start or resume is in flight (Task 7A)
     syncing: new Map() // planned-session id → writes not yet acknowledged
   };
 }
 
-/** One session action, manual form, or fresh read at a time. */
+/** One session action, manual form, fresh read, or start at a time. */
 function isWeekBusy(week) {
-  return week.reading || week.action !== null || week.manual !== null;
+  return week.reading || week.starting || week.action !== null || week.manual !== null;
 }
 
 /* ---------- Pure helpers (exported for tests) ---------- */
@@ -2028,11 +2046,18 @@ function sessionItem(ctx, session, today, busy) {
     item.append(sync);
   }
 
-  // Lifecycle actions exist only while the session is PLANNED (§7.1). No Start (Task 7).
+  // Lifecycle actions exist only while the session is PLANNED (§7.1); a STARTED
+  // session can be resumed (Task 7A). Terminal statuses have no actions.
+  const label = `${session.routineName} on ${formatDayLabel(session.localDate)}`;
+  if (session.status === PlannedSessionStatus.STARTED) {
+    const buttons = element("div", "fp-session-actions");
+    buttons.append(startButton("resume-session", "Resume", `Resume ${label}`, session.id, busy));
+    item.append(buttons);
+  }
   if (session.status === PlannedSessionStatus.PLANNED) {
-    const label = `${session.routineName} on ${formatDayLabel(session.localDate)}`;
     const buttons = element("div", "fp-session-actions");
     buttons.append(
+      startButton("start-session", "Start", `Start ${label}`, session.id, busy),
       occurrenceButton("move-session", "Move", `Move ${label}`, session.id, busy),
       occurrenceButton("skip-session", "Skip", `Skip ${label}`, session.id, busy),
       occurrenceButton("cancel-session", "Cancel session", `Cancel ${label}`, session.id, busy),
@@ -2599,4 +2624,545 @@ async function saveManual(ctx) {
     onFailure: message => { if (!isWeekBusy(week)) showManual(ctx, { date, routineId }, message); }
   });
   loadWeek(ctx);
+}
+
+/* ===============================
+   WORKOUTS: START, RESUME, LIVE VIEW (Task 7A; design §6.7, §7, §9.2–§9.4, §15)
+   - Planned: Start on PLANNED sessions and Resume on STARTED sessions call
+     startPlannedWorkout(), which reads the session fresh and either resumes
+     `p_<id>` or creates it in one batch. When the service could not confirm
+     its reads with the server and created a workout, the view warns that a
+     start made on another device may be overwritten on sync (§9.3, R2).
+   - Unplanned: an active routine (fresh snapshot; archived refused) or an
+     empty workout, via startUnplannedWorkout(). Never retried. Refused while
+     any ACTIVE workout is known (listActiveWorkoutSessions, §9.3 step 1); the
+     blocking workout can be opened. Planned starts are not guarded.
+   - Live view: subscribes to the workout and its sets (ctx.track), shows the
+     items, targets, and already logged sets. Read-only in Task 7A: no logging,
+     adding, completing, or abandoning. Closing it releases both subscriptions
+     and never changes the workout. No init-time discovery (Task 8).
+================================ */
+
+const WORKOUT_ERROR_MESSAGES = Object.freeze({
+  [ErrorCategory.NOT_FOUND]: "The workout no longer exists.",
+  [ErrorCategory.INVALID_DOCUMENT]: "The stored workout data could not be read.",
+  [ErrorCategory.INVALID_STATE]: "The workout is no longer in progress."
+});
+
+const WORKOUT_STATUS_LABELS = Object.freeze({
+  [WorkoutStatus.ACTIVE]: "In progress",
+  [WorkoutStatus.COMPLETED]: "Completed",
+  [WorkoutStatus.ABANDONED]: "Abandoned"
+});
+
+export const UNCONFIRMED_START_WARNING =
+  "This device could not check with the server whether this session was already started on another device. " +
+  "If it was, the workout recorded there may be overwritten when this device syncs. Sets logged there are kept.";
+
+const NOT_ON_DEVICE_MESSAGE =
+  "This workout is not available on this device yet. If it was started on another device or while offline, " +
+  "it appears once this device has synced with the server. Nothing has been changed.";
+const NOT_FOUND_MESSAGE = "This workout does not exist on the server. Nothing has been changed.";
+
+function createWorkoutState() {
+  return {
+    notice: null,    // { kind, text }
+    unplanned: null, // { reading, saving, error, blocking: [workout], unreadable } while the form is open
+    view: null       // the open live view (openWorkout)
+  };
+}
+
+/* ---------- Pure helpers (exported for tests) ---------- */
+
+/** `"Upper body A" workout` or `Unplanned workout`, with no date. */
+export function workoutName(session) {
+  if (session.routineName !== null) return `"${session.routineName}" workout`;
+  return session.origin === WorkoutOrigin.UNPLANNED ? "Unplanned workout" : "Workout";
+}
+
+/** `"Upper body A" workout, started Wed 14 Oct` */
+export function workoutLabel(session) {
+  return `${workoutName(session)}, started ${formatDayLabel(session.localDate)}`;
+}
+
+/** "10 reps × 60 kg", "Left: 12 reps" */
+export function describeSet(set) {
+  const side = set.side === Side.LEFT ? "Left: " : set.side === Side.RIGHT ? "Right: " : "";
+  const reps = set.reps === 1 ? "1 rep" : `${set.reps} reps`;
+  return `${side}${reps}${set.weight === null ? "" : ` × ${set.weight} kg`}`;
+}
+
+/** Items in prescription order (then occurrence ID), each with its sets by number and side. */
+export function liveItems(session, sets) {
+  const sideRank = side => (side === null ? 0 : side === Side.LEFT ? 1 : 2);
+  return Object.values(session.items)
+    .sort((a, b) => a.order - b.order || (a.occurrenceId < b.occurrenceId ? -1 : 1))
+    .map(item => ({
+      item,
+      sets: sets.filter(set => set.occurrenceId === item.occurrenceId)
+        .sort((a, b) => a.setNumber - b.setNumber || sideRank(a.side) - sideRank(b.side))
+    }));
+}
+
+/* ---------- Notices and write follow-up ---------- */
+
+function setWorkoutNotice(ctx, kind, text) {
+  ctx.workout.notice = { kind, text };
+  renderWorkout(ctx);
+}
+
+/**
+ * A start was applied locally; `write` settles on server acknowledgement. A
+ * rejection means it was not saved (Firestore reverts it): report it. Never retried.
+ */
+function followWorkoutStart(ctx, write, { saved, failed, reloadWeek = false }) {
+  write.then(() => {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    setWorkoutNotice(ctx, "info", saved);
+    if (reloadWeek) loadWeek(ctx);
+  }, error => {
+    console.error("Fitness Planner: workout start write failed", error);
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    setWorkoutNotice(ctx, "error", `${failed} ${errorMessage(error, WORKOUT_ERROR_MESSAGES)}`);
+    if (reloadWeek) loadWeek(ctx);
+  });
+}
+
+/* ---------- Planned start and resume (§9.3) ---------- */
+
+/**
+ * `kind` is "start" (PLANNED row) or "resume" (STARTED row). The service reads
+ * the session fresh, so a status changed elsewhere is refused (or resumed).
+ */
+async function startPlanned(ctx, id, kind) {
+  const week = ctx.week;
+  const known = week.sessions.find(entry => entry.id === id);
+  const expected = kind === "start" ? PlannedSessionStatus.PLANNED : PlannedSessionStatus.STARTED;
+  if (!known || known.status !== expected || isWeekBusy(week) || ctx.workout.view !== null ||
+      ctx.workout.unplanned?.saving) return;
+  const label = sessionLabel(known);
+  const verb = kind === "start" ? "started" : "resumed";
+
+  week.starting = true;
+  renderWeek(ctx);
+  let result;
+  try {
+    result = await ctx.service.startPlannedWorkout(id, new Date());
+  } catch (error) {
+    if (!ctx.alive()) { ctx.dispose(); return; }
+    week.starting = false;
+    const refused = error instanceof ValidationError && error.field === "status";
+    if (!refused) console.error(`Fitness Planner: planned workout could not be ${verb}`, error);
+    setWeekNotice(ctx, "error", refused
+      ? `${label} can no longer be ${verb}. Its status has changed; the week has been reloaded.`
+      : `${label} could not be ${verb}. ${errorMessage(error, PLANNED_ERROR_MESSAGES)}`);
+    loadWeek(ctx);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  week.starting = false;
+
+  const created = !result.resumed;
+  if (created) {
+    ctx.workout.notice = { kind: "info", text: `${label} started. Saved on this device, syncing…` };
+    followWorkoutStart(ctx, result.write, {
+      saved: `${label} started.`,
+      failed: `${label} was not started.`,
+      reloadWeek: true
+    });
+  } else {
+    ctx.workout.notice = kind === "start"
+      ? { kind: "info", text: `${label} had already been started. It has been resumed.` }
+      : null;
+  }
+  openWorkout(ctx, result.workoutSessionId, {
+    warning: created && result.serverConfirmed !== true ? UNCONFIRMED_START_WARNING : null
+  });
+  loadWeek(ctx);
+}
+
+/* ---------- Unplanned start (§9.3) ---------- */
+
+/** `{ docs, invalid }` of ACTIVE workouts, or `{ error }`. */
+async function readActiveWorkouts(ctx) {
+  try {
+    return await ctx.service.listActiveWorkoutSessions();
+  } catch (error) {
+    console.error("Fitness Planner: checking workouts in progress failed", error);
+    return { error };
+  }
+}
+
+/** Applies a guard read to the open form; true when an unplanned start may go ahead. */
+function applyActiveCheck(form, active, prefix) {
+  if (active.error) {
+    form.blocking = [];
+    form.unreadable = 0;
+    form.error = `${prefix}Workouts in progress could not be checked. ${errorMessage(active.error, WORKOUT_ERROR_MESSAGES)}`;
+    return false;
+  }
+  form.blocking = [...active.docs].sort((a, b) => a.startedAt - b.startedAt);
+  form.unreadable = active.invalid.length;
+  return form.blocking.length === 0;
+}
+
+/** Opens the form after reloading routines and checking for ACTIVE workouts. */
+async function openUnplanned(ctx) {
+  const state = ctx.workout;
+  if (state.unplanned !== null || state.view !== null) return;
+  const form = { reading: true, saving: false, error: null, blocking: [], unreadable: 0 };
+  state.unplanned = form;
+  state.notice = null;
+  renderWorkout(ctx);
+  part(ctx, "unplanned-routine").focus();
+
+  const [, active] = await Promise.all([loadRoutines(ctx), readActiveWorkouts(ctx)]);
+  if (!ctx.alive()) { ctx.dispose(); return; }
+  if (state.unplanned !== form) return; // closed meanwhile
+  form.reading = false;
+  applyActiveCheck(form, active, "");
+  if (form.error === null && (!ctx.routines.loaded || ctx.routines.loadError !== null)) {
+    form.error = "Routines could not be loaded, so only an empty workout can be started. Retry in Routines.";
+  }
+  renderWorkout(ctx);
+}
+
+function closeUnplanned(ctx) {
+  const form = ctx.workout.unplanned;
+  if (!form || form.saving) return;
+  ctx.workout.unplanned = null;
+  renderWorkout(ctx);
+}
+
+/**
+ * Re-checks for ACTIVE workouts, re-reads the routine (refusing archived,
+ * missing, or unusable ones), then calls startUnplannedWorkout() once.
+ */
+async function startUnplanned(ctx) {
+  const state = ctx.workout;
+  const form = state.unplanned;
+  if (!form || form.reading || form.saving) return;
+  const routineId = part(ctx, "unplanned-routine").value;
+  if (routineId !== "") {
+    const known = ctx.routines.routines.get(routineId);
+    if (!known || known.isArchived) {
+      form.error = "Choose an active routine or an empty workout.";
+      renderWorkout(ctx);
+      return;
+    }
+  }
+
+  form.saving = true;
+  form.error = null;
+  renderWorkout(ctx);
+  const stillOpen = () => {
+    if (!ctx.alive()) { ctx.dispose(); return false; }
+    return state.unplanned === form;
+  };
+  const refuse = message => {
+    form.saving = false;
+    form.error = message;
+    renderWorkout(ctx);
+  };
+
+  const active = await readActiveWorkouts(ctx);
+  if (!stillOpen()) return;
+  if (!applyActiveCheck(form, active, "The workout was not started. ")) {
+    refuse(form.error ?? "The workout was not started. Another workout is in progress.");
+    return;
+  }
+
+  let routine = null;
+  if (routineId !== "") {
+    let snapshot;
+    try {
+      snapshot = await readRoutineSnapshot(ctx, routineId);
+    } catch (error) {
+      if (!stillOpen()) return;
+      console.error("Fitness Planner: reading routine for an unplanned workout failed", error);
+      refuse(`The workout was not started. The routine could not be read. ${errorMessage(error, ROUTINE_ERROR_MESSAGES)}`);
+      return;
+    }
+    if (!stillOpen()) return;
+    if (snapshot.problem) {
+      refuse(`The workout was not started. ${snapshot.problem}`);
+      return;
+    }
+    routine = snapshot.routine;
+  }
+
+  let result;
+  try {
+    result = await ctx.service.startUnplannedWorkout({ routineId: routine ? routine.id : null, now: new Date() });
+  } catch (error) {
+    if (!stillOpen()) return;
+    if (!(error instanceof ValidationError)) console.error("Fitness Planner: starting an unplanned workout failed", error);
+    // Not idempotent (§9.2): never retried automatically.
+    refuse(`The workout was not started. ${errorMessage(error, routine ? ROUTINE_ERROR_MESSAGES : WORKOUT_ERROR_MESSAGES)}`);
+    return;
+  }
+  if (!ctx.alive()) { ctx.dispose(); return; }
+
+  const what = routine ? `Unplanned "${routine.name}" workout` : "Empty unplanned workout";
+  state.unplanned = null;
+  state.notice = { kind: "info", text: `${what} started. Saved on this device, syncing…` };
+  followWorkoutStart(ctx, result.write, { saved: `${what} started.`, failed: `${what} was not started.` });
+  openWorkout(ctx, result.workoutSessionId);
+}
+
+/** Opens a workout listed as blocking an unplanned start (Task 8 boundary: no global discovery). */
+function openBlockingWorkout(ctx, id) {
+  const form = ctx.workout.unplanned;
+  if (!form || form.saving || !form.blocking.some(session => session.id === id)) return;
+  ctx.workout.notice = null;
+  openWorkout(ctx, id);
+}
+
+/* ---------- Live view (§9.2, §9.4) ---------- */
+
+function openWorkout(ctx, workoutSessionId, { warning = null } = {}) {
+  releaseView(ctx);
+  ctx.workout.unplanned = null;
+  const view = {
+    id: workoutSessionId,
+    warning,
+    session: undefined,   // undefined: no snapshot yet; null: no document; { invalid }; or the workout
+    sessionFromCache: false,
+    sessionPending: false,
+    sets: [],
+    invalidSets: [],
+    pendingIds: new Set(),
+    error: null,
+    unsubscribers: []
+  };
+  ctx.workout.view = view;
+  renderWorkout(ctx);
+  part(ctx, "live-title").focus();
+  subscribeView(ctx, view);
+}
+
+function subscribeView(ctx, view) {
+  const current = () => {
+    if (!ctx.alive()) { ctx.dispose(); return false; }
+    return ctx.workout.view === view;
+  };
+  const failed = error => {
+    if (!current()) return;
+    console.error("Fitness Planner: workout subscription failed", error);
+    view.error = `The workout could not be loaded. ${errorMessage(error, WORKOUT_ERROR_MESSAGES)}`;
+    renderWorkout(ctx);
+  };
+  try {
+    view.unsubscribers.push(ctx.track(ctx.service.subscribeWorkoutSession(view.id, snapshot => {
+      if (!current()) return;
+      view.session = snapshot.session;
+      view.sessionPending = snapshot.hasPendingWrites;
+      view.sessionFromCache = snapshot.fromCache;
+      renderWorkout(ctx);
+    }, failed)));
+    view.unsubscribers.push(ctx.track(ctx.service.subscribeWorkoutSets(view.id, snapshot => {
+      if (!current()) return;
+      view.sets = snapshot.docs;
+      view.invalidSets = snapshot.invalid;
+      view.pendingIds = snapshot.pendingIds;
+      renderWorkout(ctx);
+    }, failed)));
+  } catch (error) {
+    failed(error);
+  }
+}
+
+/** Releases the open view's subscriptions (also removing them from the context) and closes it. */
+function releaseView(ctx) {
+  const view = ctx.workout.view;
+  if (!view) return;
+  ctx.workout.view = null;
+  for (const unsubscribe of view.unsubscribers.splice(0)) {
+    const index = ctx.unsubscribers.indexOf(unsubscribe);
+    if (index !== -1) ctx.unsubscribers.splice(index, 1);
+    callSafely(unsubscribe);
+  }
+}
+
+/** Back to the plan. The workout itself is not changed. */
+function closeWorkout(ctx) {
+  if (!ctx.workout.view) return;
+  releaseView(ctx);
+  renderWorkout(ctx);
+  loadWeek(ctx);
+}
+
+function reloadWorkout(ctx) {
+  const view = ctx.workout.view;
+  if (view) openWorkout(ctx, view.id, { warning: view.warning });
+}
+
+/* ---------- Rendering ---------- */
+
+function renderWorkout(ctx) {
+  if (!ctx.alive()) return;
+  const state = ctx.workout;
+  show(part(ctx, "planning"), state.view === null);
+  show(part(ctx, "workout-start"), state.view === null && state.unplanned === null);
+
+  const notice = part(ctx, "workout-notice");
+  part(ctx, "workout-notice-text").textContent = state.notice?.text ?? "";
+  notice.classList.toggle("fp-notice-error", state.notice?.kind === "error");
+  show(notice, state.notice !== null);
+
+  renderUnplanned(ctx);
+  renderLive(ctx);
+}
+
+/** "Empty workout" first, then active routines by name. Keeps a still-offered selection. */
+function renderUnplannedPicker(ctx) {
+  const select = part(ctx, "unplanned-routine");
+  const previous = select.value;
+  const empty = element("option", "", "Empty workout");
+  empty.value = "";
+  const active = [...ctx.routines.routines.values()]
+    .filter(routine => !routine.isArchived)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  select.replaceChildren(empty, ...active.map(routine => {
+    const option = element("option", "", routine.name);
+    option.value = routine.id;
+    return option;
+  }));
+  if (active.some(routine => routine.id === previous)) select.value = previous;
+}
+
+function renderUnplanned(ctx) {
+  const form = ctx.workout.unplanned;
+  const open = form !== null && ctx.workout.view === null;
+  show(part(ctx, "unplanned-form"), open);
+  if (open) renderUnplannedPicker(ctx);
+  show(part(ctx, "unplanned-reading"), open && form.reading);
+
+  const blocking = open ? form.blocking : [];
+  part(ctx, "unplanned-blocking-list").replaceChildren(...blocking.map(session => {
+    const item = element("li", "fp-blocking-item");
+    item.dataset.fpWorkoutId = session.id;
+    const label = workoutLabel(session);
+    const button = element("button", "btn-secondary btn-sm", "Open");
+    button.type = "button";
+    button.dataset.fpAction = "open-workout";
+    button.dataset.fpId = session.id;
+    button.setAttribute("aria-label", `Open ${label}`);
+    button.disabled = form.saving;
+    item.append(element("span", "", label), button);
+    return item;
+  }));
+  show(part(ctx, "unplanned-blocking"), blocking.length > 0);
+
+  const unreadable = open ? form.unreadable : 0;
+  part(ctx, "unplanned-unreadable").textContent = unreadable === 0 ? "" : unreadable === 1
+    ? "1 workout record marked as in progress could not be read. It is not shown and has not been changed."
+    : `${unreadable} workout records marked as in progress could not be read. They are not shown and have not been changed.`;
+  show(part(ctx, "unplanned-unreadable"), unreadable > 0);
+
+  part(ctx, "unplanned-error").textContent = open ? form.error ?? "" : "";
+  show(part(ctx, "unplanned-error"), open && form.error !== null);
+  part(ctx, "unplanned-submit").disabled = !open || form.reading || form.saving || blocking.length > 0;
+  part(ctx, "unplanned-back").disabled = open && form.saving;
+}
+
+function renderLive(ctx) {
+  const view = ctx.workout.view;
+  show(part(ctx, "live"), view !== null);
+  const session = view?.session;
+  const valid = session !== undefined && session !== null && session.invalid !== true;
+
+  part(ctx, "live-title").textContent = valid ? workoutName(session) : "Workout";
+  part(ctx, "live-meta").textContent = valid
+    ? [
+      WORKOUT_STATUS_LABELS[session.status] ?? session.status,
+      session.origin === WorkoutOrigin.PLANNED ? "Planned" : "Unplanned",
+      `Started ${formatDayLabel(session.localDate)}`
+    ].join(" · ")
+    : "";
+
+  part(ctx, "live-warning").textContent = view?.warning ?? "";
+  show(part(ctx, "live-warning"), Boolean(view?.warning));
+  show(part(ctx, "live-loading"), view !== null && session === undefined && view.error === null);
+
+  let problem = null;
+  if (view?.error) problem = view.error;
+  else if (view && session === null) problem = view.sessionFromCache ? NOT_ON_DEVICE_MESSAGE : NOT_FOUND_MESSAGE;
+  else if (session?.invalid === true) problem = `This workout could not be read (${session.reason}). It has not been changed.`;
+  part(ctx, "live-problem-text").textContent = problem ?? "";
+  show(part(ctx, "live-problem"), problem !== null);
+  show(part(ctx, "live-retry"), problem !== null);
+
+  const finished = valid && session.status !== WorkoutStatus.ACTIVE;
+  part(ctx, "live-state").textContent = finished
+    ? `This workout is ${(WORKOUT_STATUS_LABELS[session.status] ?? session.status).toLowerCase()}. It can no longer be changed here.`
+    : "";
+  show(part(ctx, "live-state"), finished);
+
+  // §9.2: pending writes and cache-only data are stated, never presented as confirmed.
+  let sync = null;
+  if (valid && (view.sessionPending || view.pendingIds.size > 0)) sync = "Saved on this device, syncing…";
+  else if (valid && view.sessionFromCache) sync = "Showing data saved on this device. Changes from other devices may not be included yet.";
+  part(ctx, "live-sync").textContent = sync ?? "";
+  show(part(ctx, "live-sync"), sync !== null);
+
+  const entries = valid ? liveItems(session, view.sets) : [];
+  part(ctx, "live-items").replaceChildren(...entries.map(entry => liveItem(entry, view.pendingIds)));
+  show(part(ctx, "live-items"), entries.length > 0);
+  show(part(ctx, "live-empty"), valid && entries.length === 0);
+
+  // Invalid set documents, and sets whose item is not in the workout, are reported, never rendered or rewritten.
+  const orphans = valid ? view.sets.filter(set => !Object.hasOwn(session.items, set.occurrenceId)) : [];
+  const problems = valid
+    ? [
+      ...view.invalidSets.map(record => `${record.id ?? "(unknown ID)"}: ${record.reason}`),
+      ...orphans.map(set => `${set.id}: not part of an exercise in this workout`)
+    ]
+    : [];
+  part(ctx, "live-invalid-summary").textContent = problems.length === 1
+    ? "1 set record could not be shown. It has not been changed."
+    : `${problems.length} set records could not be shown. They have not been changed.`;
+  part(ctx, "live-invalid-list").replaceChildren(...problems.map(text => element("li", "", text)));
+  show(part(ctx, "live-invalid"), problems.length > 0);
+}
+
+function liveItem({ item, sets }, pendingIds) {
+  const node = element("li", "fp-live-item");
+  node.dataset.fpOccurrenceId = item.occurrenceId;
+  const heading = element("div", "fp-exercise-heading");
+  heading.append(element("span", "fp-live-item-name", item.exerciseName));
+  if (item.source === ItemSource.ADDED) heading.append(badge("", "Added", "added"));
+  node.append(heading);
+
+  const kind = [TRACKING_TYPE_LABELS[item.trackingType] ?? item.trackingType];
+  if (item.laterality === Laterality.UNILATERAL) kind.push("each side");
+  const targets = item.source === ItemSource.PRESCRIBED ? `Target: ${describeTargets(item)}` : "No targets";
+  const targetLine = element("p", "fp-live-targets", targets);
+  targetLine.dataset.fpTargets = "";
+  node.append(targetLine, element("p", "text-muted fp-session-meta", kind.join(" · ")));
+  if (item.notes.trim() !== "") node.append(element("p", "text-muted fp-session-meta", item.notes));
+
+  const summary = element("p", "text-muted fp-session-meta", sets.length === 0
+    ? "No sets logged"
+    : sets.length === 1 ? "1 set logged" : `${sets.length} sets logged`);
+  summary.dataset.fpSetCount = "";
+  node.append(summary);
+  if (sets.length > 0) {
+    const list = element("ol", "fp-live-sets");
+    list.append(...sets.map(set => {
+      const pending = pendingIds.has(set.id);
+      const row = element("li", `fp-live-set${pending ? " fp-live-set-pending" : ""}`,
+        `Set ${set.setNumber} · ${describeSet(set)}${pending ? " · saved on this device, syncing…" : ""}`);
+      row.dataset.fpSetId = set.id;
+      return row;
+    }));
+    node.append(list);
+  }
+  return node;
+}
+
+function startButton(action, text, ariaLabel, id, disabled) {
+  const button = occurrenceButton(action, text, ariaLabel, id, disabled);
+  button.className = "btn-primary btn-sm";
+  return button;
 }

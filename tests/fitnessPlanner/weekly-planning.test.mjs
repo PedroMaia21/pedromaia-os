@@ -669,16 +669,15 @@ describe("week view: sessions", () => {
     for (const id of ["started", "completed", "abandoned", "on-today"]) assert.equal(session(root, id).classList.contains("fp-session-muted"), false, id);
   });
 
-  it("only PLANNED sessions have actions (Task 6B), and there is no Start control (Task 7)", async () => {
+  it("only PLANNED sessions have lifecycle actions (Tasks 6B, 7A); STARTED offers Resume; terminal statuses none", async () => {
     const root = await open(service({ planned: SESSIONS() }));
+    const expected = {
+      PLANNED: ["start-session", "move-session", "skip-session", "cancel-session", "refresh-session"],
+      STARTED: ["resume-session"]
+    };
     for (const s of SESSIONS()) {
       const actions = session(root, s.id).querySelectorAll("[data-fp-action]").map(b => b.dataset.fpAction);
-      assert.deepEqual(actions, s.status === "PLANNED"
-        ? ["move-session", "skip-session", "cancel-session", "refresh-session"]
-        : [], s.id);
-    }
-    for (const button of root.querySelectorAll("button")) {
-      assert.doesNotMatch(button.textContent, /^Start\b/, "no Start button");
+      assert.deepEqual(actions, expected[s.status] ?? [], s.id);
     }
   });
 

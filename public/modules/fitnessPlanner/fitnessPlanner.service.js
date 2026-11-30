@@ -221,12 +221,14 @@ export function createFitnessService({ db, uid } = {}) {
    * Existence check that is "server, falling back to cache" (§9.3 step 4).
    * Offline, getDoc rejects with `unavailable` for a document the cache has
    * never seen; for this check that means "not known locally".
+   * `fromServer` is false whenever the answer did not come from the server.
    */
   async function existsPreferServer(ref) {
     try {
-      return (await getDoc(ref)).exists();
+      const snapshot = await getDoc(ref);
+      return { exists: snapshot.exists(), fromServer: !snapshot.metadata.fromCache };
     } catch (error) {
-      if (error?.code === "unavailable") return false;
+      if (error?.code === "unavailable") return { exists: false, fromServer: false };
       throw error;
     }
   }
@@ -429,22 +431,30 @@ export function createFitnessService({ db, uid } = {}) {
    * Starts (or resumes) the workout for a planned session without a
    * transaction (§9.3). Reads use the server when reachable and the cache
    * otherwise, so this works offline once the planned session is in the cache.
-   * Returns `{ workoutSessionId, resumed, write }`; `write` is null on resume.
+   * Returns `{ workoutSessionId, resumed, serverConfirmed, write }`; `write` is
+   * null on resume. `serverConfirmed` is true only when every read the decision
+   * used came from the server. When it is false and a workout was created, a
+   * start made elsewhere that this cache has not seen may be overwritten on
+   * sync (the §9.3 accepted limitation); the UI warns about it.
    */
   async function startPlannedWorkout(plannedSessionId, now) {
     requireNow(now);
+    const plannedSnapshot = await getDoc(plannedRef(plannedSessionId));
+    const plannedFromServer = !plannedSnapshot.metadata.fromCache;
     const planned = requireValid(DocumentKind.PLANNED_SESSION,
-      await readDoc(DocumentKind.PLANNED_SESSION, plannedRef(plannedSessionId)), "Planned session");
+      plannedSnapshot.exists() ? fromSnapshot(DocumentKind.PLANNED_SESSION, plannedSnapshot) : null, "Planned session");
     if (planned.status === PlannedSessionStatus.STARTED) {
-      return { workoutSessionId: planned.workoutSessionId, resumed: true, write: null };
+      return { workoutSessionId: planned.workoutSessionId, resumed: true, serverConfirmed: plannedFromServer, write: null };
     }
     // Refuses anything that is not PLANNED → STARTED (throws ValidationError).
     const nextPlanned = transition(LifecycleKind.PLANNED_SESSION, planned, PlannedSessionStatus.STARTED, now);
     validatePlannedSession(nextPlanned);
 
     const workoutSessionId = buildPlannedWorkoutSessionId(planned.id);
-    if (await existsPreferServer(workoutRef(workoutSessionId))) {
-      return { workoutSessionId, resumed: true, write: null };
+    const existing = await existsPreferServer(workoutRef(workoutSessionId));
+    const serverConfirmed = plannedFromServer && existing.fromServer;
+    if (existing.exists) {
+      return { workoutSessionId, resumed: true, serverConfirmed, write: null };
     }
 
     const workout = {
@@ -469,7 +479,7 @@ export function createFitnessService({ db, uid } = {}) {
       workoutSessionId: nextPlanned.workoutSessionId,
       updatedAt: serverTimestamp()
     });
-    return commit(batch, { workoutSessionId, resumed: false });
+    return commit(batch, { workoutSessionId, resumed: false, serverConfirmed });
   }
 
   /**
